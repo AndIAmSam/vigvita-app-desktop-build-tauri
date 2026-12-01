@@ -4,7 +4,7 @@
  *
  * IMPORTANTE:
  * - Solo aplica cuando el usuario autenticado es SuperAdmin (`isAdmin === true`).
- * - NO afecta a TeamLeader, Advisor ni Advisor_Trainee.
+ * - NO afecta a TeamLeader, Advisor, Advisor_Trainee ni Training.
  * - Solo filtra la visualización del selector en la UI; NO altera `equipoLider`,
  *   cachés de UUIDs, hidratación de `relationship.created_for` ni sincronización.
  */

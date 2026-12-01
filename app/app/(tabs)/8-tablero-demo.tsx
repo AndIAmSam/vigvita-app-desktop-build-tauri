@@ -30,7 +30,7 @@ export default function TableroCopiaScreen() {
     const {
         advisor, logout, showAlert,
         nombreCliente, guardarProspecto, listaClientes, cargarProspecto, borrarCliente, nuevoAnalisis, actualizarEstadoProspecto,
-        importarRespaldo, forceSync, syncStatus, currentClientId, cita,
+        importarRespaldo, forceSync, syncStatus, currentClientId, currentServerId, cita,
         listaNube, isFetchingCloud, fetchSincronizadosNube,
         isLider, isAdmin, equipoLider, verificarLider, asesorSeleccionadoGlobal, setAsesorSeleccionadoGlobal,
         actualizarAcompanamiento, actualizarAsesorProspecto
@@ -309,8 +309,14 @@ export default function TableroCopiaScreen() {
         }
 
         let cToOpen: ClienteGuardado | undefined;
-        if (currentClientId) {
-            cToOpen = listaClientes.find((c: any) => c.id === currentClientId);
+        if (currentClientId || currentServerId) {
+            cToOpen =
+                (currentClientId ? listaClientes.find((c: any) => c.id === currentClientId) : undefined) ||
+                (currentClientId ? listaNube.find((c: any) => c.id === currentClientId) : undefined) ||
+                (currentServerId
+                    ? listaClientes.find((c: any) => c.serverId === currentServerId) ||
+                      listaNube.find((c: any) => c.serverId === currentServerId || c.id === currentServerId)
+                    : undefined);
         }
 
         const draftProspecto: ClienteGuardado = cToOpen || {
@@ -326,14 +332,30 @@ export default function TableroCopiaScreen() {
     };
     const handleLimpiar = () => confirmarAccion("¿Iniciar nuevo prospecto?", nuevoAnalisis);
     const handleCargar = (c: any) => confirmarAccion(`¿Cargar "${c.nombre}"?`, () => cargarProspecto(c));
-    const handleBorrar = (id: string) => confirmarAccion("¿Borrar?", () => borrarCliente(id));
+    const handleBorrar = (id: string) => {
+        const target =
+            listaClientes.find((c) => c.id === id) ||
+            listaNube.find((c) => c.id === id || c.serverId === id);
+        if (target && !target.sincronizado) {
+            confirmarAccion(
+                `¿Eliminar a "${target.nombre}"?\n\n⚠️ Este ADN aún NO se ha sincronizado a la nube. Si lo borras ahora, sus datos se perderán permanentemente.`,
+                () => borrarCliente(id)
+            );
+            return;
+        }
+        const label = target?.nombre ? `¿Eliminar a "${target.nombre}"?` : "¿Borrar este prospecto?";
+        confirmarAccion(label, () => borrarCliente(id));
+    };
 
     // --- GESTIÓN DE ESTATUS Y MODAL ---
     const abrirModalEstado = (c: ClienteGuardado) => {
         setModalClient(c);
 
         let hasAppointment = false;
-        if (c.id === 'NUEVO_DRAFT_PENDING' || c.id === currentClientId) {
+        const isCurrentClient =
+            c.id === currentClientId ||
+            (Boolean(currentServerId) && (c.serverId === currentServerId || c.id === currentServerId));
+        if (c.id === 'NUEVO_DRAFT_PENDING' || isCurrentClient) {
             hasAppointment = !!(cita?.dia || cita?.mes || cita?.hora);
         } else {
             hasAppointment = !!(c.data?.cita?.dia || c.data?.cita?.mes || c.data?.cita?.hora);
@@ -391,7 +413,10 @@ export default function TableroCopiaScreen() {
                     cerrarModalEstado();
                     nuevoAnalisis(true);
                 }
-            } else if (modalClient.id === currentClientId) {
+            } else if (
+                modalClient.id === currentClientId ||
+                (Boolean(currentServerId) && (modalClient.serverId === currentServerId || modalClient.id === currentServerId))
+            ) {
                 // Es el prospecto activo ya guardado, actualizamos el estado e inmediatamente guardamos los datos crudos consolidados
                 await guardarProspecto(modalEstadoSel, modalEstadoSel === 'cierre' ? modalPolizasSel : []);
                 cerrarModalEstado();
@@ -511,7 +536,7 @@ export default function TableroCopiaScreen() {
                                 <Text style={{ color: '#be123c', fontWeight: 'bold', fontSize: 16 }}>Modo de Capacitación Activo</Text>
                             </View>
                             <Text style={{ color: '#9f1239', fontSize: 13, lineHeight: 18 }}>
-                                Tus ADNs creados aquí no se enviarán a ningún servidor, se quedan en local solamente. Esto no contabilizará para tus métricas o progreso. Este espacio es para que practiques libremente.
+                                Los ADNs creados aquí se guardan únicamente en este dispositivo y no se envían al servidor ni afectan métricas reales. Este espacio es exclusivo para capacitación y práctica.
                             </Text>
                         </View>
                     </Animated.View>
@@ -1137,10 +1162,12 @@ const AnimatedClientRow = ({ cliente, index, onLoad, onDelete, onAbrirModalEstad
                 </View>
 
                 <View style={styles.rowRight}>
-                    {/* Indicador de Sincronización */}
-                    <View style={[styles.iconBtn, { backgroundColor: cliente.sincronizado ? '#dbeafe' : '#fef3c7' }]}>
-                        <FontAwesome name={cliente.sincronizado ? "cloud" : "clock-o"} size={14} color={cliente.sincronizado ? COLORS.nubeSync : COLORS.nubePending} />
-                    </View>
+                    {/* Indicador de Sincronización (en capacitación los ADNs son solo locales) */}
+                    {!isTraining && (
+                        <View style={[styles.iconBtn, { backgroundColor: cliente.sincronizado ? '#dbeafe' : '#fef3c7' }]}>
+                            <FontAwesome name={cliente.sincronizado ? "cloud" : "clock-o"} size={14} color={cliente.sincronizado ? COLORS.nubeSync : COLORS.nubePending} />
+                        </View>
+                    )}
 
                     {/* BOTÓN ACOMPAÑAMIENTO — Solo para asesores normales */}
                     {esAsesorNormal && (

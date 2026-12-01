@@ -233,15 +233,26 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
     `;
   }
 
+  const rawHijos = Array.isArray(data.hijos) ? data.hijos : [];
+  const hasExcludedHijos = rawHijos.some((h: any) => h?.incluirAnalisis === false);
+  const hijosActivos = rawHijos.filter((h: any) => h?.incluirAnalisis !== false);
+  const educacionAnualTotal =
+    !hasExcludedHijos && totales.educacionAnual !== undefined
+      ? totales.educacionAnual
+      : hijosActivos.reduce((acc: number, h: any) => acc + (Number(h?.ahorroAnual) || 0), 0);
+
   html += `
         <h2 style="background-color: #8cbe27; color: white; padding-bottom: 10px;">1. Planeación Educativa</h2>
         <table>
             <thead><tr><th>Hijo</th><th>Edad</th><th>Faltan</th><th>Universidad</th><th style="text-align: right;">Costo</th><th style="text-align: right;">Ahorro Anual</th></tr></thead>
             <tbody>
-                ${data.hijos.map((h: any) => `<tr><td>${txt(h.nombre)}</td><td>${txt(h.edad)}</td><td>${h.yearsFaltantes}</td><td>${txt(h.universidad)}</td><td style="text-align: right;">${money(h.costoProyectado)}</td><td style="text-align: right;">${money(h.ahorroAnual)}</td></tr>`).join("")}
+                ${hijosActivos.length > 0
+      ? hijosActivos.map((h: any) => `<tr><td>${txt(h.nombre)}</td><td>${txt(h.edad)}</td><td>${h.yearsFaltantes}</td><td>${txt(h.universidad)}</td><td style="text-align: right;">${money(h.costoProyectado)}</td><td style="text-align: right;">${money(h.ahorroAnual)}</td></tr>`).join("")
+      : '<tr><td colspan="6" style="text-align:center; font-style:italic; color:#777; padding:8px;">Sin hijos incluidos en el análisis educativo.</td></tr>'
+    }
             </tbody>
         </table>
-        <div style="text-align:right; font-weight:bold; font-size:11px;">TOTAL AHORRO ANUAL EDUCACIÓN: ${money(totales.educacionAnual)}</div>
+        <div style="text-align:right; font-weight:bold; font-size:11px;">TOTAL AHORRO ANUAL EDUCACIÓN: ${money(educacionAnualTotal)}</div>
 
         <h2 style="background-color: #2665ad; color: white; padding-bottom: 10px;">2. Proyección de Retiro (Inflación Proyectada: 4%)</h2>
         <div class="grid">

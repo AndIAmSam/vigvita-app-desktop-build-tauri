@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { CustomScrollView } from '../../components/CustomScrollView';
 import { View, Text, ScrollView, TextInput, StyleSheet, TouchableOpacity, ActivityIndicator, Platform, Animated, Dimensions } from 'react-native';
 import { FontAwesome } from '@expo/vector-icons';
-import { useFinancialData, Referido } from '../../context/FinancialContext';
+import { useFinancialData, Referido, isHijoAnalisisActivo } from '../../context/FinancialContext';
 import { generatePDF } from '../../utils/pdfGenerator';
 import { truncateToUtf8Bytes } from '../../utils/utf8';
 
@@ -100,7 +100,8 @@ export default function ReferidosScreen() {
   const handleGeneratePDF = async (type: 'cliente' | 'asesor') => {
     setLoading(true);
     // Recálculos
-    const educacionAnual = hijos.reduce((acc, h) => acc + h.ahorroAnual, 0);
+    const hijosActivos = hijos.filter(isHijoAnalisisActivo);
+    const educacionAnual = hijosActivos.reduce((acc, h) => acc + (Number(h.ahorroAnual) || 0), 0);
     const espVida = parse(jubilacion.esperanzaVida);
     const edadRet = parse(jubilacion.edadRetiro);
     const duracion = (espVida > edadRet) ? (espVida - edadRet) : 0;
@@ -133,7 +134,7 @@ export default function ReferidosScreen() {
     const capitalJubFuturo = capitalJub * Math.pow(1 + TASA_INFLACION, faltanJub);
 
     const fullData = {
-      nombreCliente, perfil, piramideLevels, hijos, jubilacion, activos, pasivos, seguros, ingresos,
+      nombreCliente, perfil, piramideLevels, hijos: hijosActivos, jubilacion, activos, pasivos, seguros, ingresos,
       gastosBasicos, gastosVariables, fallecimiento, detalle, cita, referidos,
       advisor,
       totales: {

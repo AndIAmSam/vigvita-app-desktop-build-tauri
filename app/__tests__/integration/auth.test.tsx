@@ -121,7 +121,12 @@ describe('Auth — Login, Logout, Session Management', () => {
     global.fetch = jest.fn(() =>
       Promise.resolve({
         ok: true, status: 200,
-        json: () => Promise.resolve({ token: 'train-token', name: 'Trainee', training: true, is_leader: false }),
+        json: () => Promise.resolve({
+          token: 'train-token',
+          name: 'Trainee',
+          redirect: '/trainee/calendar',
+          training: true,
+        }),
       })
     ) as jest.Mock;
 
@@ -131,6 +136,143 @@ describe('Auth — Login, Logout, Session Management', () => {
     await act(async () => { jest.runAllTimers(); });
 
     expect(ctx.advisor.training).toBe(true);
+    expect(ctx.advisor.isLider).toBe(false);
+    expect(ctx.advisor.isAdmin).toBe(false);
+    expect(ctx.isLider).toBe(false);
+    expect(ctx.isAdmin).toBe(false);
+  });
+
+  it('API v17 — Login del rol Training (redirect /training/home + training=true) bloquea perfiles/equipo y permite access-status y logout', async () => {
+    const calledRequests: Array<{ url: string; method: string; auth?: string }> = [];
+    global.fetch = jest.fn((url: string, opts?: any) => {
+      calledRequests.push({
+        url,
+        method: opts?.method || 'GET',
+        auth: opts?.headers?.Authorization,
+      });
+      if (url.includes('/api/login')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            token: 'training-team-token',
+            name: 'Instructor Capacitación',
+            redirect: '/training/home',
+            training: true,
+          }),
+        });
+      }
+      if (url.includes('/api/me/access-status')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null }),
+        });
+      }
+      if (url.includes('/api/logout')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ status: 'success' }),
+        });
+      }
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        headers: new Map([['content-type', 'text/plain']]),
+        text: () => Promise.resolve('Not Found'),
+      });
+    }) as jest.Mock;
+
+    let result: any;
+    await act(async () => {
+      result = await ctx.login('capacitacion@vigvita.com', 'pass');
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(result.success).toBe(true);
+    expect(ctx.advisor.training).toBe(true);
+    expect(ctx.advisor.isLider).toBe(false);
+    expect(ctx.advisor.isAdmin).toBe(false);
+    expect(ctx.isLider).toBe(false);
+    expect(ctx.isAdmin).toBe(false);
+
+    // Intentar operaciones que tocarían endpoints 404 para Training: ninguna debe salir a red
+    await act(async () => {
+      ctx.setNombreCliente('Prospecto Práctica');
+    });
+    await act(async () => {
+      await ctx.guardarProspecto();
+      await ctx.fetchSincronizadosNube();
+      await ctx.verificarLider();
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(ctx.listaClientes).toHaveLength(1);
+    expect(ctx.listaClientes[0].sincronizado).toBe(true);
+
+    // Borrar el prospecto local (incluso si tuviera serverId) tampoco debe llamar DELETE /api/profiles/{id}
+    const createdId = ctx.listaClientes[0].id;
+    await act(async () => {
+      await ctx.borrarCliente(createdId);
+    });
+
+    // Validar sesión debe funcionar vía GET /api/me/access-status
+    let sessionOk = false;
+    await act(async () => {
+      sessionOk = await ctx.validateSession();
+    });
+    expect(sessionOk).toBe(true);
+
+    // Logout debe invalidar sesión en servidor vía POST /api/logout con el token de Training
+    await act(async () => {
+      await ctx.logout();
+    });
+
+    const urls = calledRequests.map((r) => r.url);
+    expect(urls.some((u) => u.includes('/api/profiles'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/team'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/me/access-status'))).toBe(true);
+    expect(
+      calledRequests.some(
+        (r) =>
+          r.url.includes('/api/logout') &&
+          r.method === 'POST' &&
+          r.auth === 'Bearer training-team-token'
+      )
+    ).toBe(true);
+    expect(ctx.advisor).toBeNull();
+  });
+
+  it('API v17 — Defensivo: training=true prevalece incluso si llegara is_leader=true o redirect /admin', async () => {
+    global.fetch = jest.fn((url: string) => {
+      if (url.includes('/api/login')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            token: 'weird-train-token',
+            name: 'Misconfigured Training',
+            redirect: '/admin/dashboard',
+            training: true,
+            is_leader: true,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ access_expires_at: null }) });
+    }) as jest.Mock;
+
+    await act(async () => {
+      await ctx.login('weird@vigvita.com', 'pass');
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(ctx.advisor.training).toBe(true);
+    expect(ctx.advisor.isLider).toBe(false);
+    expect(ctx.advisor.isAdmin).toBe(false);
+    expect(ctx.isLider).toBe(false);
+    expect(ctx.isAdmin).toBe(false);
   });
 
   it('Login con is_leader=true setea advisor.isLider', async () => {
@@ -391,6 +533,45 @@ describe('Auth — Login, Logout, Session Management', () => {
     expect(calledUrls.some((u) => u.includes('/api/me/access-status'))).toBe(true);
     expect(calledUrls.some((u) => u.includes('/app/d/u.json'))).toBe(false);
     expect(calledUrls.some((u) => u.includes('/api/profiles'))).toBe(false);
+    expect(ctx.advisor).toBeNull();
+  });
+
+  it('API v17 — validateSession para rol Training usa GET /api/me/access-status y hace logout en 404 text/plain', async () => {
+    const calledUrls: string[] = [];
+    global.fetch = jest.fn((url: string) => {
+      calledUrls.push(url);
+      if (url.includes('/api/login')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            token: 'training-revoked-token',
+            name: 'Capacitador',
+            redirect: '/training/home',
+            training: true,
+          }),
+        });
+      }
+      if (url.includes('/api/me/access-status')) {
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          headers: new Map([['content-type', 'text/plain']]),
+          text: () => Promise.resolve('Not Found'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ status: 'success' }) });
+    }) as jest.Mock;
+
+    await act(async () => {
+      await ctx.login('trainer@vigvita.com', 'pass');
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(calledUrls.some((u) => u.includes('/api/me/access-status'))).toBe(true);
+    expect(calledUrls.some((u) => u.includes('/api/profiles'))).toBe(false);
+    expect(calledUrls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    expect(calledUrls.some((u) => u.includes('/app/d/u.json'))).toBe(false);
     expect(ctx.advisor).toBeNull();
   });
 

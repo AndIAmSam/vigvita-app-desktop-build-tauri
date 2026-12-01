@@ -323,7 +323,15 @@ export default function TabLayout() {
         let bgColor = 'rgba(255, 255, 255, 0.85)';
         let borderColor = 'transparent';
 
-        if (!isOnline) {
+        if (advisor?.training) {
+          // Modo capacitación (Advisor_Trainee / Training): solo local, sin sincronización a la nube
+          icon = 'graduation-cap';
+          iconColor = '#e11d48';
+          label = 'Modo capacitación (solo local)';
+          labelColor = '#be123c';
+          bgColor = 'rgba(255, 241, 242, 0.95)';
+          borderColor = '#fda4af';
+        } else if (!isOnline) {
           // Sin conexión
           icon = 'wifi';
           iconColor = '#f59e0b';

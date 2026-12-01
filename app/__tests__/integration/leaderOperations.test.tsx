@@ -170,7 +170,12 @@ describe('Team Leader Operations', () => {
         return {
           status: 200,
           ok: true,
-          json: async () => ({ token: 'train-token', training: true, is_leader: false, name: 'Trainee' }),
+          json: async () => ({
+            token: 'train-token',
+            redirect: '/trainee/calendar',
+            training: true,
+            name: 'Trainee',
+          }),
         };
       }
       return { status: 200, ok: true, json: async () => ({ access_expires_at: null }) };
@@ -193,7 +198,52 @@ describe('Team Leader Operations', () => {
     });
 
     expect(requestedUrls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('/api/team'))).toBe(false);
     expect(ctx.isLider).toBe(false);
+    expect(ctx.equipoLider).toEqual([]);
+
+    root.unmount();
+  });
+
+  it('API v17 — Rol Training (redirect /training/home) nunca llama a /api/profile-advisors ni /api/team', async () => {
+    const requestedUrls: string[] = [];
+    (global.fetch as jest.Mock).mockImplementation(async (url: string) => {
+      requestedUrls.push(url);
+      if (url.includes('/api/login')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            token: 'training-team-token',
+            redirect: '/training/home',
+            training: true,
+            name: 'Equipo Capacitación',
+          }),
+        };
+      }
+      return { status: 200, ok: true, json: async () => ({ access_expires_at: null }) };
+    });
+
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    await act(async () => {
+      await ctx.login('training@vigvita.com', 'password123');
+    });
+    await act(async () => {
+      await ctx.verificarLider();
+    });
+
+    expect(requestedUrls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('/api/team'))).toBe(false);
+    expect(ctx.isLider).toBe(false);
+    expect(ctx.isAdmin).toBe(false);
     expect(ctx.equipoLider).toEqual([]);
 
     root.unmount();
@@ -429,6 +479,129 @@ describe('Team Leader Operations', () => {
     const lastPayload = sentPayloads[sentPayloads.length - 1];
     expect(lastPayload.clients[0].advisor_id).toBeUndefined();
     expect(ctx.listaClientes.find((c) => c.nombre === 'ADN Atascado')).toBeUndefined();
+
+    root.unmount();
+  });
+
+  it('Re-guardar ADN activo tras Rescue Mode parcial preserva serverId y advisor_id sin crear duplicado (regresión caso Diego)', async () => {
+    const gabyUuid = 'b6001976-7a37-11f1-ae78-0ef2cf235309';
+    const joseUuid = '4d379d95-da0e-11f1-8708-0ef2cf235309';
+    const ricardoServerUuid = '16af8cd8-754e-41f1-8708-0ef2cf235309';
+    const mockStorage = require('@react-native-async-storage/async-storage');
+
+    // Estado inicial idéntico al de Diego: Fernando (403) + Ricardo (para Jose Francisco) pendientes en clientes_db
+    const fernandoLocal = {
+      id: 'local-fernando',
+      nombre: 'Fernando Lopez',
+      fechaCreacion: '17/11/2026',
+      estatusAdquisicion: 'en_espera',
+      accompanimentStatus: 'unaccompanied',
+      asesorAsignado: { id: gabyUuid, nombre: 'GABRIELA GISELLE VELEZ LUNA' },
+      sincronizado: false,
+      data: { perfil: { telefono: '5511111111', dependientes: [] } },
+    };
+    const ricardoLocal = {
+      id: 'local-ricardo-2',
+      nombre: 'Ricardo Ortiz',
+      fechaCreacion: '19/11/2026',
+      estatusAdquisicion: 'en_espera',
+      accompanimentStatus: 'observation',
+      asesorAsignado: { id: joseUuid, nombre: 'JOSE FRANCISCO GONZALEZ POZOS' },
+      sincronizado: false,
+      data: { perfil: { telefono: '5522222222', dependientes: [] }, notas: 'Versión 1' },
+    };
+
+    await mockStorage.setItem('clientes_db', JSON.stringify([fernandoLocal, ricardoLocal]));
+
+    const ricardoPosts: any[] = [];
+    (global.fetch as jest.Mock).mockImplementation(async (url: string, opts?: any) => {
+      if (url.includes('/api/login')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ token: 'diego-token', is_leader: true, name: 'Diego Dominguez' }),
+        };
+      }
+      if (url.includes('/api/profile-advisors')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ advisors: [{ id: joseUuid, name: 'JOSE FRANCISCO GONZALEZ POZOS' }] }),
+        };
+      }
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        const parsed = JSON.parse(opts.body);
+        if (parsed.clients.some((c: any) => c.advisor_id === gabyUuid)) {
+          return {
+            status: 403,
+            ok: false,
+            headers: new Map([['content-type', 'application/json']]),
+            text: async () => JSON.stringify({ error: 'not_authorized_for_advisor' }),
+            json: async () => ({ error: 'not_authorized_for_advisor' }),
+          };
+        }
+        const single = parsed.clients[0];
+        if (single?.name === 'Ricardo Ortiz') {
+          ricardoPosts.push(single);
+          // 1ra vez (creación sin id): devuelve ricardoServerUuid; 2da vez (update con id + advisor_id): data=[]
+          return {
+            status: 201,
+            ok: true,
+            json: async () => ({ data: single.id ? [] : [ricardoServerUuid] }),
+          };
+        }
+        return { status: 201, ok: true, json: async () => ({ data: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ profiles: [], access_expires_at: null }) };
+    });
+
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    await act(async () => {
+      await ctx.login('diego@vigvita.com', 'pass');
+    });
+    await act(async () => {
+      await ctx.verificarLider();
+    });
+
+    // Abrir Ricardo en el formulario (aún con su local ID antes de sincronizar)
+    await act(async () => {
+      await ctx.cargarProspecto(ricardoLocal as any);
+    });
+    expect(ctx.currentClientId).toBe('local-ricardo-2');
+    expect(ctx.currentServerId).toBeNull();
+
+    // 1. Rescue Mode parcial: Fernando falla 403, Ricardo sube y pasa a listaNube con ricardoServerUuid
+    await act(async () => {
+      await ctx.forceSync();
+    });
+    expect(ctx.currentServerId).toBe(ricardoServerUuid);
+    expect(ctx.listaNube.some((c) => c.serverId === ricardoServerUuid)).toBe(true);
+    expect(ctx.listaClientes.map((c) => c.id)).toEqual(['local-fernando']);
+
+    // 2. Usuario edita y vuelve a presionar "Guardar" con Ricardo aún abierto en el formulario
+    act(() => {
+      ctx.updateNotas('Versión 2 editada tras rescate');
+    });
+    await act(async () => {
+      await ctx.guardarProspecto();
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    // Debe haber enviado 2 POST individuales para Ricardo: creación + actualización
+    expect(ricardoPosts.length).toBeGreaterThanOrEqual(2);
+    const resavePayload = ricardoPosts[ricardoPosts.length - 1];
+    // CRÍTICO: DEBE preservar TANTO el id del servidor como el advisor_id de Jose Francisco
+    expect(resavePayload.id).toBe(ricardoServerUuid);
+    expect(resavePayload.advisor_id).toBe(joseUuid);
+    expect(resavePayload.data.notes).toBe('Versión 2 editada tras rescate');
 
     root.unmount();
   });

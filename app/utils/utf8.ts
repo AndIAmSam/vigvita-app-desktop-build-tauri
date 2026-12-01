@@ -1,5 +1,5 @@
 /**
- * Utilidades UTF-8, UUID y coerción numérica estricta para API Desktop v16.
+ * Utilidades UTF-8, UUID y coerción numérica estricta para API Desktop v17.
  *
  * En v16, el servidor mide límites de longitud en BYTES UTF-8 (no caracteres UTF-16):
  * - clients[].name: máx. 100 bytes UTF-8

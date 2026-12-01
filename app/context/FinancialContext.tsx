@@ -84,7 +84,16 @@ export interface Hijo {
   costoProyectado: number;
   ahorroAnual: number;
   linked?: boolean;
+  incluirAnalisis?: boolean;
 }
+
+export const isHijoAnalisisActivo = (h?: Pick<Hijo, "incluirAnalisis"> | null): boolean =>
+  h?.incluirAnalisis !== false;
+
+const isDependienteHijo = (parentesco?: string): boolean => {
+  const norm = (parentesco || "").toLowerCase();
+  return norm.includes("hijo") || norm.includes("hija");
+};
 
 export interface JubilacionData {
   esperanzaVida: string;
@@ -583,10 +592,55 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   const listaClientesRef = useRef<ClienteGuardado[]>([]);
   listaClientesRef.current = listaClientes;
   const [currentClientId, setCurrentClientId] = useState<string | null>(null);
+  const currentClientIdRef = useRef<string | null>(null);
+  currentClientIdRef.current = currentClientId;
+  const updateCurrentClientId = (id: string | null) => {
+    currentClientIdRef.current = id;
+    setCurrentClientId(id);
+  };
   const [currentServerId, setCurrentServerId] = useState<string | null>(null);
+  const currentServerIdRef = useRef<string | null>(null);
+  currentServerIdRef.current = currentServerId;
+  const updateCurrentServerId = (id: string | null) => {
+    currentServerIdRef.current = id;
+    setCurrentServerId(id);
+  };
   const [listaNube, setListaNube] = useState<ClienteGuardado[]>([]);
+  const listaNubeRef = useRef<ClienteGuardado[]>([]);
+  listaNubeRef.current = listaNube;
   const [isFetchingCloud, setIsFetchingCloud] = useState(false);
   const isSyncingRef = useRef(false);
+
+  // Respaldo redundante en archivo muerto local para cada ADN sincronizado (cero pérdida de datos)
+  const archiveSyncedClients = async (syncedClients: ClienteGuardado[]) => {
+    if (syncedClients.length === 0) return;
+    try {
+      const rawArchive = await storage.getItem<string>("clientes_archive_db");
+      const archiveDB: ClienteGuardado[] = rawArchive ? JSON.parse(rawArchive) : [];
+      let changed = false;
+
+      for (const synced of syncedClients) {
+        if (!synced.serverId) continue;
+        const entryToSave: ClienteGuardado = {
+          ...synced,
+          sincronizado: true,
+        };
+        const existingIdx = archiveDB.findIndex((a) => a.serverId === synced.serverId);
+        if (existingIdx >= 0) {
+          archiveDB[existingIdx] = entryToSave;
+        } else {
+          archiveDB.push(entryToSave);
+        }
+        changed = true;
+      }
+
+      if (changed) {
+        await storage.setItem("clientes_archive_db", JSON.stringify(archiveDB));
+      }
+    } catch (e) {
+      console.warn("No se pudo respaldar prospectos sincronizados en clientes_archive_db:", e);
+    }
+  };
 
   // Estados Data
   const [perfil, setPerfil] = useState<PerfilData>(initialPerfil);
@@ -709,6 +763,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   // AUTO SYNC TRIGGER
   // ACTUALIZACIÓN DE ESTADO DE UI (Sin trigger de red para evitar loops)
   useEffect(() => {
+    // En modo capacitación (Advisor_Trainee / Training) no existe sincronización a la nube
+    if (advisor?.training) {
+      setSyncStatus("synced");
+      return;
+    }
     // Buscamos si hay algo SIN sincronizar
     const hayPendientes = listaClientes.some((c) => !c.sincronizado);
     if (hayPendientes) {
@@ -716,7 +775,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     } else {
       setSyncStatus("synced");
     }
-  }, [listaClientes, isOnline]);
+  }, [listaClientes, isOnline, advisor?.training]);
 
   // AUTO SYNC SOLO AL RECUPERAR CONEXIÓN
   // (Previene loops infinitos si la red rechaza los prospectos repetidamente,
@@ -820,8 +879,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     if (!isInitialized) return;
 
-    const dependientesHijos = perfil.dependientes.filter(d =>
-      d.parentesco.toLowerCase().includes("hijo")
+    const dependientesHijos = (perfil?.dependientes || []).filter(d =>
+      isDependienteHijo(d?.parentesco)
     );
 
     setHijos(prevHijos => {
@@ -832,6 +891,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
       const hijosMap = new Map();
       newHijos.forEach((h, idx) => hijosMap.set(h.id, { h, idx }));
+      const depHijosIds = new Set(dependientesHijos.map(d => d.id));
 
       dependientesHijos.forEach(dep => {
         if (hijosMap.has(dep.id)) {
@@ -867,12 +927,16 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           }
         } else {
           // --- FALLBACK: Buscar hijo existente por nombre para evitar duplicados ---
-          // Usa un Set de índices ya vinculados para no reusar el mismo hijo cuando
-          // hay dos dependientes con nombre similar.
-          const fallbackIdx = newHijos.findIndex((h, idx) => 
-            h.nombre.trim().toLowerCase() === dep.nombre.trim().toLowerCase() && 
-            !usedFallbackIndices.has(idx)
-          );
+          // Usa un Set de índices ya vinculados y evita re-vincular nombres vacíos o
+          // hijos que ya pertenecen a otro dependiente activo.
+          const depNombreNorm = dep.nombre.trim().toLowerCase();
+          const fallbackIdx = depNombreNorm
+            ? newHijos.findIndex((h, idx) =>
+                h.nombre.trim().toLowerCase() === depNombreNorm &&
+                !usedFallbackIndices.has(idx) &&
+                !depHijosIds.has(h.id)
+              )
+            : -1;
 
           if (fallbackIdx >= 0) {
             // Re-vincular: actualizar ID y datos del dependiente sin crear duplicado
@@ -884,35 +948,36 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
             changed = true;
           } else {
             // Genuinamente nuevo hijo detectado en dependientes
-          const edadNum = parseInt(dep.edad);
-          const defaultUni = LISTA_UNIVERSIDADES[0];
-          let yearsFaltantes = 0;
-          let costoProyectado = 0;
-          let ahorroAnual = 0;
+            const edadNum = parseInt(dep.edad);
+            const defaultUni = LISTA_UNIVERSIDADES[0];
+            let yearsFaltantes = 0;
+            let costoProyectado = 0;
+            let ahorroAnual = 0;
 
-          if (!isNaN(edadNum)) {
-            const faltan = 18 - edadNum;
-            yearsFaltantes = faltan > 0 ? faltan : 0;
-            const yearEntrada = currentYear + yearsFaltantes;
-            costoProyectado = getCostoUniversidad(defaultUni, yearEntrada);
-            if (yearsFaltantes <= 0) {
-              ahorroAnual = costoProyectado;
-            } else {
-              ahorroAnual = costoProyectado / yearsFaltantes;
+            if (!isNaN(edadNum)) {
+              const faltan = 18 - edadNum;
+              yearsFaltantes = faltan > 0 ? faltan : 0;
+              const yearEntrada = currentYear + yearsFaltantes;
+              costoProyectado = getCostoUniversidad(defaultUni, yearEntrada);
+              if (yearsFaltantes <= 0) {
+                ahorroAnual = costoProyectado;
+              } else {
+                ahorroAnual = costoProyectado / yearsFaltantes;
+              }
             }
-          }
 
-          newHijos.push({
-            id: dep.id, // Usar el mismo ID para vincularlos
-            nombre: dep.nombre,
-            edad: dep.edad,
-            universidad: defaultUni,
-            yearsFaltantes,
-            costoProyectado,
-            ahorroAnual,
-            linked: true
-          });
-          changed = true;
+            newHijos.push({
+              id: dep.id, // Usar el mismo ID para vincularlos
+              nombre: dep.nombre,
+              edad: dep.edad,
+              universidad: defaultUni,
+              yearsFaltantes,
+              costoProyectado,
+              ahorroAnual,
+              linked: true,
+              incluirAnalisis: true,
+            });
+            changed = true;
           }
         }
       });
@@ -972,14 +1037,16 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       note_health: toSafeString(data.perfil?.notaSalud),
       note_risks: toSafeString(data.perfil?.notaRiesgos),
     },
-    children: (data.hijos || []).map((h: any) => ({
-      name: toSafeString(h?.nombre),
-      age: parseIntSafe(h?.edad),
-      university: toSafeString(h?.universidad),
-      years_remaining: parseIntSafe(h?.yearsFaltantes),
-      projected_cost: parseFloatSafe(h?.costoProyectado),
-      annual_savings: parseFloatSafe(h?.ahorroAnual),
-    })),
+    children: (data.hijos || [])
+      .filter((h: any) => isHijoAnalisisActivo(h))
+      .map((h: any) => ({
+        name: toSafeString(h?.nombre),
+        age: parseIntSafe(h?.edad),
+        university: toSafeString(h?.universidad),
+        years_remaining: parseIntSafe(h?.yearsFaltantes),
+        projected_cost: parseFloatSafe(h?.costoProyectado),
+        annual_savings: parseFloatSafe(h?.ahorroAnual),
+      })),
     retirement: {
       life_expectancy: parseIntSafe(data.jubilacion?.esperanzaVida),
       retirement_age: parseIntSafe(data.jubilacion?.edadRetiro),
@@ -1108,7 +1175,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     const ts = Date.now();
 
     // 1. Generar dependientes con IDs estables (timestamp compartido)
-    const dependientes = (data.profile?.dependents || []).map((d: any, i: number) => ({
+    const rawDependents = Array.isArray(data.profile?.dependents)
+      ? data.profile.dependents.filter((d: any) => d && typeof d === "object")
+      : [];
+    const dependientes = rawDependents.map((d: any, i: number) => ({
       id: d.id || `dep-${ts}-${i}`,
       nombre: d.name || "",
       edad: toStr(d.age),
@@ -1118,34 +1188,67 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
     // 2. Identificar dependientes que son hijos para cross-reference con el arreglo de children
     const depHijos = dependientes.filter((d: any) =>
-      d.parentesco.toLowerCase().includes("hijo")
+      isDependienteHijo(d.parentesco)
     );
 
     // 3. Generar hijos con IDs alineados a sus dependientes correspondientes.
-    //    Esto evita que el useEffect CHILDREN SYNC los considere nuevos y cree duplicados.
+    //    - Paso 1: Emparejar hijos del servidor (análisis activo) con dependientes "Hijo" por ID o nombre+edad.
+    //    - Paso 2: Emparejar remanentes por nombre no vacío (por si la edad difiere).
+    //    - Paso 3: Cualquier dependiente "Hijo" ausente en data.children se restaura con incluirAnalisis: false
+    //      para preservar la exclusión del análisis educativo sin alterar el contrato del backend.
     const usedDepIds = new Set<string>();
-    const hijos = (data.children || []).map((h: any, i: number) => {
+    const matchedDepByChildIdx = new Map<number, any>();
+    const rawChildren = Array.isArray(data.children)
+      ? data.children.filter((h: any) => h && typeof h === "object")
+      : [];
+
+    rawChildren.forEach((h: any, i: number) => {
       const nombre = h.name || "";
       const edad = toStr(h.age);
 
-      // Buscar dependiente correspondiente por nombre+edad
-      const matchingDep = depHijos.find((d: any) =>
-        d.nombre.trim().toLowerCase() === nombre.trim().toLowerCase() &&
-        d.edad === edad &&
-        !usedDepIds.has(d.id)
-      );
+      let matchingDep = h.id
+        ? depHijos.find((d: any) => d.id === h.id && !usedDepIds.has(d.id))
+        : undefined;
 
-      let id: string;
-      if (h.id) {
-        id = h.id; // Preservar ID del servidor si existe
-      } else if (matchingDep) {
-        id = matchingDep.id; // Usar el MISMO ID que el dependiente
-        usedDepIds.add(id);
-      } else {
-        id = `hijo-${ts}-${i}`; // Hijo manual sin dependiente correspondiente
+      if (!matchingDep) {
+        matchingDep = depHijos.find((d: any) =>
+          d.nombre.trim().toLowerCase() === nombre.trim().toLowerCase() &&
+          d.edad === edad &&
+          !usedDepIds.has(d.id)
+        );
       }
 
-      return {
+      if (matchingDep) {
+        usedDepIds.add(matchingDep.id);
+        matchedDepByChildIdx.set(i, matchingDep);
+      }
+    });
+
+    rawChildren.forEach((h: any, i: number) => {
+      if (matchedDepByChildIdx.has(i)) return;
+      const nombreNorm = (h.name || "").trim().toLowerCase();
+      if (!nombreNorm) return;
+
+      const matchingDep = depHijos.find((d: any) =>
+        d.nombre.trim().toLowerCase() === nombreNorm &&
+        !usedDepIds.has(d.id)
+      );
+      if (matchingDep) {
+        usedDepIds.add(matchingDep.id);
+        matchedDepByChildIdx.set(i, matchingDep);
+      }
+    });
+
+    const enabledByDepId = new Map<string, Hijo>();
+    const unlinkedChildren: Hijo[] = [];
+
+    rawChildren.forEach((h: any, i: number) => {
+      const nombre = h.name || "";
+      const edad = toStr(h.age);
+      const matchingDep = matchedDepByChildIdx.get(i);
+      const id = matchingDep ? matchingDep.id : (h.id || `hijo-${ts}-${i}`);
+
+      const mappedChild: Hijo = {
         id,
         nombre,
         edad,
@@ -1153,117 +1256,144 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         yearsFaltantes: h.years_remaining ?? 0,
         costoProyectado: h.projected_cost ?? 0,
         ahorroAnual: h.annual_savings ?? 0,
+        ...(matchingDep ? { linked: true } : {}),
+        incluirAnalisis: true,
       };
+
+      if (matchingDep) {
+        enabledByDepId.set(matchingDep.id, mappedChild);
+      } else {
+        unlinkedChildren.push(mappedChild);
+      }
     });
 
+    const hijos: Hijo[] = [
+      ...depHijos.map((dep: any) => {
+        const existing = enabledByDepId.get(dep.id);
+        if (existing) return existing;
+        return {
+          id: dep.id,
+          nombre: dep.nombre,
+          edad: dep.edad,
+          universidad: LISTA_UNIVERSIDADES[0],
+          yearsFaltantes: 0,
+          costoProyectado: 0,
+          ahorroAnual: 0,
+          linked: true,
+          incluirAnalisis: false,
+        };
+      }),
+      ...unlinkedChildren,
+    ];
+
     return {
-    perfil: {
-      telefono: data.profile?.phone || "",
-      ocupacion: data.profile?.occupation || "",
-      hobbies: data.profile?.hobbies || "",
-      deporte: data.profile?.sport || "",
-      fuma: data.profile?.smoker || false,
-      fechaNacimiento: data.profile?.birth_date || "",
-      estadoCivil: data.profile?.marital_status || "",
-      conyugeNombre: data.profile?.spouse_name || "",
-      conyugeTelefono: data.profile?.spouse_phone || "",
-      conyugeFechaNacimiento: data.profile?.spouse_birth_date || "",
-      conyugeOcupacion: data.profile?.spouse_occupation || "",
-      conyugeFuma: data.profile?.spouse_smoker || false,
-      conyugeHobbies: data.profile?.spouse_hobbies || "",
-      conyugeDeporte: data.profile?.spouse_sport || "",
-      dependientes,
-      notaProteccion: data.profile?.note_protection || "",
-      notaEducacion: data.profile?.note_education || "",
-      notaAhorro: data.profile?.note_savings || "",
-      notaJubilacion: data.profile?.note_retirement || "",
-      notaSalud: data.profile?.note_health || "",
-      notaRiesgos: data.profile?.note_risks || "",
-    },
-    hijos,
-    jubilacion: {
-      esperanzaVida: toStr(data.retirement?.life_expectancy),
-      edadRetiro: toStr(data.retirement?.retirement_age),
-      montoMensual: toStr(data.retirement?.monthly_amount),
-      edadActual: toStr(data.retirement?.current_age),
-    },
-    activos: {
-      ahorros: toStr(data.assets?.savings),
-      casa: toStr(data.assets?.house),
-      otrosInmuebles: toStr(data.assets?.other_properties),
-      vehiculos: toStr(data.assets?.vehicles),
-      inversiones: toStr(data.assets?.investments),
-      otros: toStr(data.assets?.other),
-    },
-    pasivos: {
-      hipoteca: toStr(data.liabilities?.mortgage),
-      prestamos: toStr(data.liabilities?.loans),
-      tarjetas: toStr(data.liabilities?.credit_cards),
-      limiteCredito: toStr(data.liabilities?.credit_limit),
-      otros: toStr(data.liabilities?.other),
-    },
-    seguros: {
-      individual: unmapInsuranceItem(data.insurance?.individual),
-      colectivo: unmapInsuranceItem(data.insurance?.group),
-      otros: unmapInsuranceItem(data.insurance?.other),
-    },
-    ingresos: {
-      titular: toStr(data.income?.holder),
-      conyuge: toStr(data.income?.spouse),
-      prestacionesTitular: data.income?.holder_benefits || "",
-      prestacionesConyuge: data.income?.spouse_benefits || "",
-    },
-    gastosBasicos: {
-      servicios: toStr(data.fixed_expenses?.utilities),
-      vivienda: toStr(data.fixed_expenses?.housing),
-      alimentacion: toStr(data.fixed_expenses?.food),
-      colegios: toStr(data.fixed_expenses?.schools),
-      transporte: toStr(data.fixed_expenses?.transportation),
-      seguros: toStr(data.fixed_expenses?.insurance),
-    },
-    gastosVariables: {
-      creditos: toStr(data.variable_expenses?.credit_payments),
-      recreacion: toStr(data.variable_expenses?.recreation),
-      entretenimiento: toStr(data.variable_expenses?.entertainment),
-      domestico: toStr(data.variable_expenses?.household),
-      salud: toStr(data.variable_expenses?.health),
-      otros: toStr(data.variable_expenses?.other),
-    },
-    fallecimiento: {
-      gastosSepelio: toStr(data.death_expenses?.funeral_costs),
-      gastosIncapacidad: toStr(data.death_expenses?.disability_costs),
-    },
-    detalle: {
-      otrosIngresos: toStr(data.plan_details?.other_income),
-      tasaInteres: toStr(data.plan_details?.interest_rate),
-      planProteccion: toStr(data.plan_details?.protection_plan),
-      planAhorro: toStr(data.plan_details?.savings_plan),
-    },
-    cita: {
-      dia: data.appointment?.day || "",
-      mes: data.appointment?.month || "",
-      hora: data.appointment?.time || "",
-      lugar: data.appointment?.location || "",
-      necesitaDecisionMaker: data.appointment?.needs_decision_maker || false,
-      nombreDecisionMaker: data.appointment?.decision_maker_name || "",
-    },
-    referidos: unmapReferralsList(data.referrals || []),
-    notas: data.notes || "",
-    piramideLevels: (() => {
-      if (!Array.isArray(data.priority_levels) || data.priority_levels.length === 0) {
-        return [...INITIAL_PIRAMIDE_LEVELS];
-      }
-      const validLevels = data.priority_levels
-        .filter((l: any) => l && l.id && l.label && l.color && l.icon)
-        .map((l: any) => ({
-          id: l.id,
-          label: l.label,
-          color: l.color,
-          icon: l.icon,
-        }));
-      // Si el filtro eliminó todos los items (datos corruptos), usar defaults
-      return validLevels.length > 0 ? validLevels : [...INITIAL_PIRAMIDE_LEVELS];
-    })(),
+      perfil: {
+        telefono: data.profile?.phone || "",
+        ocupacion: data.profile?.occupation || "",
+        hobbies: data.profile?.hobbies || "",
+        deporte: data.profile?.sport || "",
+        fuma: data.profile?.smoker || false,
+        fechaNacimiento: data.profile?.birth_date || "",
+        estadoCivil: data.profile?.marital_status || "",
+        conyugeNombre: data.profile?.spouse_name || "",
+        conyugeTelefono: data.profile?.spouse_phone || "",
+        conyugeFechaNacimiento: data.profile?.spouse_birth_date || "",
+        conyugeOcupacion: data.profile?.spouse_occupation || "",
+        conyugeFuma: data.profile?.spouse_smoker || false,
+        conyugeHobbies: data.profile?.spouse_hobbies || "",
+        conyugeDeporte: data.profile?.spouse_sport || "",
+        dependientes,
+        notaProteccion: data.profile?.note_protection || "",
+        notaEducacion: data.profile?.note_education || "",
+        notaAhorro: data.profile?.note_savings || "",
+        notaJubilacion: data.profile?.note_retirement || "",
+        notaSalud: data.profile?.note_health || "",
+        notaRiesgos: data.profile?.note_risks || "",
+      },
+      hijos,
+      jubilacion: {
+        esperanzaVida: toStr(data.retirement?.life_expectancy),
+        edadRetiro: toStr(data.retirement?.retirement_age),
+        montoMensual: toStr(data.retirement?.monthly_amount),
+        edadActual: toStr(data.retirement?.current_age),
+      },
+      activos: {
+        ahorros: toStr(data.assets?.savings),
+        casa: toStr(data.assets?.house),
+        otrosInmuebles: toStr(data.assets?.other_properties),
+        vehiculos: toStr(data.assets?.vehicles),
+        inversiones: toStr(data.assets?.investments),
+        otros: toStr(data.assets?.other),
+      },
+      pasivos: {
+        hipoteca: toStr(data.liabilities?.mortgage),
+        prestamos: toStr(data.liabilities?.loans),
+        tarjetas: toStr(data.liabilities?.credit_cards),
+        limiteCredito: toStr(data.liabilities?.credit_limit),
+        otros: toStr(data.liabilities?.other),
+      },
+      seguros: {
+        individual: unmapInsuranceItem(data.insurance?.individual),
+        colectivo: unmapInsuranceItem(data.insurance?.group),
+        otros: unmapInsuranceItem(data.insurance?.other),
+      },
+      ingresos: {
+        titular: toStr(data.income?.holder),
+        conyuge: toStr(data.income?.spouse),
+        prestacionesTitular: data.income?.holder_benefits || "",
+        prestacionesConyuge: data.income?.spouse_benefits || "",
+      },
+      gastosBasicos: {
+        servicios: toStr(data.fixed_expenses?.utilities),
+        vivienda: toStr(data.fixed_expenses?.housing),
+        alimentacion: toStr(data.fixed_expenses?.food),
+        colegios: toStr(data.fixed_expenses?.schools),
+        transporte: toStr(data.fixed_expenses?.transportation),
+        seguros: toStr(data.fixed_expenses?.insurance),
+      },
+      gastosVariables: {
+        creditos: toStr(data.variable_expenses?.credit_payments),
+        recreacion: toStr(data.variable_expenses?.recreation),
+        entretenimiento: toStr(data.variable_expenses?.entertainment),
+        domestico: toStr(data.variable_expenses?.household),
+        salud: toStr(data.variable_expenses?.health),
+        otros: toStr(data.variable_expenses?.other),
+      },
+      fallecimiento: {
+        gastosSepelio: toStr(data.death_expenses?.funeral_costs),
+        gastosIncapacidad: toStr(data.death_expenses?.disability_costs),
+      },
+      detalle: {
+        otrosIngresos: toStr(data.plan_details?.other_income),
+        tasaInteres: toStr(data.plan_details?.interest_rate),
+        planProteccion: toStr(data.plan_details?.protection_plan),
+        planAhorro: toStr(data.plan_details?.savings_plan),
+      },
+      cita: {
+        dia: data.appointment?.day || "",
+        mes: data.appointment?.month || "",
+        hora: data.appointment?.time || "",
+        lugar: data.appointment?.location || "",
+        necesitaDecisionMaker: data.appointment?.needs_decision_maker || false,
+        nombreDecisionMaker: data.appointment?.decision_maker_name || "",
+      },
+      referidos: unmapReferralsList(data.referrals || []),
+      notas: data.notes || "",
+      piramideLevels: (() => {
+        if (!Array.isArray(data.priority_levels) || data.priority_levels.length === 0) {
+          return [...INITIAL_PIRAMIDE_LEVELS];
+        }
+        const validLevels = data.priority_levels
+          .filter((l: any) => l && l.id && l.label && l.color && l.icon)
+          .map((l: any) => ({
+            id: l.id,
+            label: l.label,
+            color: l.color,
+            icon: l.icon,
+          }));
+        // Si el filtro eliminó todos los items (datos corruptos), usar defaults
+        return validLevels.length > 0 ? validLevels : [...INITIAL_PIRAMIDE_LEVELS];
+      })(),
     };
   };
 
@@ -1317,10 +1447,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     // API v16: preservar `advisor_id` (incluyendo excepción SuperAdmin) solo si es UUID válido.
     const resolvedAdvisorId = cliente.asesorAsignado
       ? resolveAdvisorId(
-          cliente.asesorAsignado.nombre,
-          sentServerId || cliente.serverId,
-          cliente.asesorAsignado.id
-        )
+        cliente.asesorAsignado.nombre,
+        sentServerId || cliente.serverId,
+        cliente.asesorAsignado.id
+      )
       : "";
     if (resolvedAdvisorId && isValidUuid(resolvedAdvisorId)) {
       payloadClient.advisor_id = resolvedAdvisorId;
@@ -1437,12 +1567,34 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       };
 
       const syncedSuccessIds = new Set<string>();
+      const syncedCloudUpserts = new Map<string, ClienteGuardado>();
       const retainedAssignedIds = new Map<string, string>();
       const updatedAdvisorsMap = new Map<string, { id: string; nombre: string }>();
       let totalRawFailed = 0;
       let totalRescueSynced = 0;
       let totalRescueFailed = 0;
       const rescueFailedReasons: string[] = [];
+
+      const recordSyncedClient = (
+        cliente: ClienteGuardado,
+        serverId: string,
+        resolvedAdvisorId?: string
+      ) => {
+        syncedSuccessIds.add(cliente.id);
+        const asesorFinal = cliente.asesorAsignado
+          ? {
+            id: resolvedAdvisorId || cliente.asesorAsignado.id,
+            nombre: cliente.asesorAsignado.nombre,
+          }
+          : undefined;
+        syncedCloudUpserts.set(serverId, {
+          ...cliente,
+          id: serverId,
+          serverId,
+          asesorAsignado: asesorFinal,
+          sincronizado: true,
+        });
+      };
 
       for (const chunkEntries of chunks) {
         const payload = { clients: chunkEntries.map((e) => e.payloadClient) };
@@ -1580,7 +1732,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                 ).length;
 
                 const localHijos = (pend.data?.hijos || []).filter(
-                  (h: any) => h.nombre || h.universidad
+                  (h: any) => isHijoAnalisisActivo(h) && (h.nombre || h.universidad)
                 ).length;
                 const serverHijos = Array.isArray(parsedData.children)
                   ? parsedData.children.length
@@ -1596,9 +1748,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                   );
                 }
 
-                syncedSuccessIds.add(pend.id);
-                if (pend.id === currentClientId) {
-                  setCurrentServerId(serverIdAsignado);
+                recordSyncedClient(pend, serverIdAsignado, entry.resolvedAdvisorId);
+                if (pend.id === currentClientIdRef.current) {
+                  updateCurrentServerId(serverIdAsignado);
                 }
                 if (pend.asesorAsignado && entry.resolvedAdvisorId) {
                   rememberAdnAdvisor(serverIdAsignado, {
@@ -1653,7 +1805,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           response.status === 403 ||
           (response.status === 404 && bodyInfo.json?.error === "some_advisors_not_found");
         if (isAdvisorAuthError && (activeAdvisor.isLider || isLider)) {
-          await verificarLider().catch(() => {});
+          await verificarLider().catch(() => { });
         }
 
         // 4. RESCUE MODE: en v16 un batch > 1 puede fallar completo por 1 solo prospecto
@@ -1719,17 +1871,27 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                   const j = await sRes.json();
                   respuestaCrudaRescate = j;
                   returnedUuid = Array.isArray(j?.data) ? j.data[0] : undefined;
-                } catch {}
+                } catch { }
 
-                // v16: si se envió `id` propio/sin colisión, `data` viene vacío `[]` y es éxito
+                // v16: si se envió `id` propio/sin colisión, `data` viene vacío `[]` y es éxito;
+                // si era nuevo (sin sentServerId) y no volvió UUID, conservar copia local por seguridad.
                 const effectiveUuid = returnedUuid || entry.sentServerId;
-                syncedSuccessIds.add(cliente.id);
+                if (!effectiveUuid) {
+                  totalRescueFailed++;
+                  rescueFailedReasons.push(`${cliente.nombre} (el servidor no devolvió UUID)`);
+                  Logger.warn(`[SYNC-RESCUE] 201 sin UUID para prospecto nuevo "${cliente.nombre}". Conservando copia local por seguridad.`, {
+                    bodyRespuesta: respuestaCrudaRescate,
+                  });
+                  continue;
+                }
+
+                recordSyncedClient(cliente, effectiveUuid, entry.resolvedAdvisorId);
                 totalRescueSynced++;
 
-                if (cliente.id === currentClientId && effectiveUuid) {
-                  setCurrentServerId(effectiveUuid);
+                if (cliente.id === currentClientIdRef.current) {
+                  updateCurrentServerId(effectiveUuid);
                 }
-                if (effectiveUuid && cliente.asesorAsignado && entry.resolvedAdvisorId) {
+                if (cliente.asesorAsignado && entry.resolvedAdvisorId) {
                   rememberAdnAdvisor(effectiveUuid, {
                     id: entry.resolvedAdvisorId,
                     nombre: cliente.asesorAsignado.nombre,
@@ -1757,9 +1919,12 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
                 let reason = `${cliente.nombre}`;
                 if (sRes.status === 403) {
-                  reason = `${cliente.nombre} (sin autorización para el asesor asignado)`;
+                  const asesorLabel = cliente.asesorAsignado?.nombre
+                    ? `para ${cliente.asesorAsignado.nombre}`
+                    : "para el asesor asignado";
+                  reason = `${cliente.nombre} (sin autorización ${asesorLabel} — puedes cambiarlo en 'hecho para')`;
                 } else if (sRes.status === 404 && sBodyInfo.json?.error === "some_advisors_not_found") {
-                  reason = `${cliente.nombre} (asesor asignado no encontrado)`;
+                  reason = `${cliente.nombre} (asesor asignado no encontrado — puedes cambiarlo en 'hecho para')`;
                 } else if (sRes.status === 422) {
                   const parsed422 = parse422Error(sBodyInfo.text, sBodyInfo.json);
                   reason = `${cliente.nombre} (${parsed422.userMessage})`;
@@ -1813,19 +1978,30 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               try {
                 const j = await retryRes.json();
                 returnedUuid = Array.isArray(j?.data) ? j.data[0] : undefined;
-              } catch {}
+              } catch { }
               const effectiveUuid = returnedUuid || refreshedEntry.sentServerId;
-              syncedSuccessIds.add(refreshedEntry.cliente.id);
-              if (refreshedEntry.cliente.id === currentClientId && effectiveUuid) {
-                setCurrentServerId(effectiveUuid);
+              if (effectiveUuid) {
+                recordSyncedClient(
+                  refreshedEntry.cliente,
+                  effectiveUuid,
+                  refreshedEntry.resolvedAdvisorId
+                );
+                if (refreshedEntry.cliente.id === currentClientIdRef.current) {
+                  updateCurrentServerId(effectiveUuid);
+                }
+                if (refreshedEntry.cliente.asesorAsignado) {
+                  rememberAdnAdvisor(effectiveUuid, {
+                    id: refreshedEntry.resolvedAdvisorId,
+                    nombre: refreshedEntry.cliente.asesorAsignado.nombre,
+                  });
+                }
+                continue;
+              } else {
+                totalRescueFailed++;
+                rescueFailedReasons.push(`${refreshedEntry.cliente.nombre} (el servidor no devolvió UUID)`);
+                Logger.warn(`[SYNC-RETRY] 201 sin UUID para prospecto nuevo "${refreshedEntry.cliente.nombre}". Conservando copia local por seguridad.`);
+                continue;
               }
-              if (effectiveUuid && refreshedEntry.cliente.asesorAsignado) {
-                rememberAdnAdvisor(effectiveUuid, {
-                  id: refreshedEntry.resolvedAdvisorId,
-                  nombre: refreshedEntry.cliente.asesorAsignado.nombre,
-                });
-              }
-              continue;
             }
           }
         }
@@ -1835,12 +2011,16 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         setSyncStatus("pending");
 
         if (response.status === 403) {
+          const singleClient = chunkEntries[0]?.cliente;
+          const asesorMsg = singleClient?.asesorAsignado?.nombre
+            ? ` a ${singleClient.asesorAsignado.nombre}`
+            : " al asesor seleccionado";
           showAlert(
-            "No tienes autorización para atribuir este ADN al asesor seleccionado. Puedes cambiar o quitar el asesor asignado desde el tablero e intentar de nuevo."
+            `El servidor no autoriza atribuir este ADN${asesorMsg} (403).\n\nTus datos están seguros en el dispositivo. Toca la etiqueta "hecho para" en su tarjeta del tablero para cambiar o quitar el asesor e intenta de nuevo.`
           );
         } else if (response.status === 404 && bodyInfo.json?.error === "some_advisors_not_found") {
           showAlert(
-            "El asesor asignado a este ADN ya no fue encontrado en el sistema. Puedes cambiar o quitar el asesor asignado desde el tablero."
+            "El asesor asignado a este ADN ya no fue encontrado en el sistema. Tus datos están seguros; toca la etiqueta \"hecho para\" en el tablero para cambiar o quitar el asesor."
           );
         } else if (response.status === 422) {
           const parsed422 = parse422Error(bodyInfo.text, bodyInfo.json);
@@ -1858,7 +2038,31 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         return "ERROR: Fallo al crear perfiles en el servidor.";
       }
 
-      // 4. Consolidar actualizaciones de estado local y persistencia
+      // 4. Consolidar actualizaciones de estado local, archivo redundante y vista de nube (cero desaparición de ADNs)
+      const upsertedCloudList = Array.from(syncedCloudUpserts.values());
+      if (upsertedCloudList.length > 0) {
+        // 4a. Respaldo redundante en clientes_archive_db ANTES de retirar de clientes_db
+        await archiveSyncedClients(upsertedCloudList);
+
+        // 4b. Inserción optimista inmediata en listaNube para que ningún ADN sincronizado
+        //     desaparezca del Tablero (incluso en sincronizaciones parciales o si falla GET /api/profiles)
+        setListaNube((prev) => {
+          const merged = [...prev];
+          for (const item of upsertedCloudList) {
+            const idx = merged.findIndex(
+              (c) => c.serverId === item.serverId || c.id === item.serverId
+            );
+            if (idx >= 0) {
+              merged[idx] = { ...merged[idx], ...item };
+            } else {
+              merged.unshift(item);
+            }
+          }
+          listaNubeRef.current = merged;
+          return merged;
+        });
+      }
+
       if (syncedSuccessIds.size > 0 || retainedAssignedIds.size > 0 || updatedAdvisorsMap.size > 0) {
         setListaClientes((prev) => {
           const listaActualizada = prev
@@ -1876,6 +2080,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               return c;
             });
 
+          listaClientesRef.current = listaActualizada;
           storage.setItem("clientes_db", JSON.stringify(listaActualizada)).catch(console.error);
           return listaActualizada;
         });
@@ -1894,9 +2099,21 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
       if (totalRescueFailed > 0 && syncedSuccessIds.size > 0) {
         setSyncStatus("pending");
+        setLastSyncTime(new Date().toLocaleTimeString());
+        // CRÍTICO: Refrescar listaNube TAMBIÉN tras sincronización parcial para mantener el Tablero al día
+        if (!skipCloudRefresh) {
+          setTimeout(() => {
+            fetchSincronizadosNube();
+          }, 500);
+        }
         showAlert(
           `✅ ${syncedSuccessIds.size} prospecto(s) sincronizado(s) con éxito.\n\n⚠️ No se pudo sincronizar: ${rescueFailedReasons.join(", ")}.\nSus datos están seguros en tu dispositivo.`
         );
+        Logger.info(`Sincronización parcial completada`, {
+          prospectosSincronizados: syncedSuccessIds.size,
+          rescatados: totalRescueSynced,
+          fallidos: totalRescueFailed,
+        });
         return "Sincronización parcial completada.";
       }
 
@@ -1935,17 +2152,18 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const fetchSincronizadosNube = async () => {
-    // API v16: Advisor_Trainee nunca puede llamar a endpoints de perfiles (devuelven 404)
-    if (advisor?.training) return;
+    const activeAdvisor = advisorRef.current || advisor;
+    // API v16–v17: Advisor_Trainee y Training nunca pueden llamar a endpoints de perfiles (devuelven 404)
+    if (activeAdvisor?.training) return;
     if (!isOnline) {
       showAlert("Sin conexión a internet. No se pueden cargar los prospectos de la nube.");
       return;
     }
-    if (!advisor?.token) return;
+    if (!activeAdvisor?.token) return;
 
     setIsFetchingCloud(true);
     try {
-      const authHeaders = { Authorization: `Bearer ${advisor.token}` };
+      const authHeaders = { Authorization: `Bearer ${activeAdvisor.token}` };
 
       // ============================================================
       // PASO 1: Obtener el ÍNDICE de perfiles (API v10+ — solo resumen)
@@ -2033,7 +2251,13 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           return mapped;
         });
 
+        listaNubeRef.current = mappedCloud;
         setListaNube(mappedCloud);
+        Logger.info(`ADNs de la nube cargados`, {
+          total: profilesList.length,
+          sanos: profilesOk.length,
+          needsResync: profilesNeedResync.length,
+        });
 
         // --- 1. Leer el archivo muerto actual (para anexar y rescatar) ---
         const rawArchive = await storage.getItem<string>("clientes_archive_db");
@@ -2057,7 +2281,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               if (!c.serverId) return true;
               // Conservar si el servidor NO lo tiene confirmado
               if (!confirmedServerIds.has(c.serverId)) return true;
-              
+
               // El servidor confirma que tiene una copia sana → seguro purgar
               // ANTES DE PURGAR: Lo guardamos en el archivo muerto (Capa extra de redundancia)
               if (!archiveDB.some(arch => arch.serverId === c.serverId)) {
@@ -2074,6 +2298,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                 archiveChanged = false; // Reset flag for next block
               }
             }
+            listaClientesRef.current = cleaned;
             return cleaned;
           });
         }
@@ -2127,6 +2352,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                 storage.setItem("clientes_archive_db", JSON.stringify(archiveDB)).catch(console.error);
               }
             }
+            listaClientesRef.current = updatedList;
             return updatedList;
           });
 
@@ -2247,8 +2473,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               // Borrar basura residual
               storage.removeItem("draft_prospect_v1");
             } else {
-              if (draftObj.currentClientId !== undefined) setCurrentClientId(draftObj.currentClientId);
-              if (draftObj.currentServerId !== undefined) setCurrentServerId(draftObj.currentServerId);
+              if (draftObj.currentClientId !== undefined) updateCurrentClientId(draftObj.currentClientId);
+              if (draftObj.currentServerId !== undefined) updateCurrentServerId(draftObj.currentServerId);
               if (draftObj.asesorSeleccionadoGlobal) setAsesorSeleccionadoGlobal(draftObj.asesorSeleccionadoGlobal);
               if (draftObj.nombreCliente) setNombreCliente(draftObj.nombreCliente);
               if (draftObj.perfil) setPerfil(draftObj.perfil);
@@ -2327,11 +2553,15 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         }
         return c;
       });
-      return changed ? next : prev;
+      if (changed) {
+        listaNubeRef.current = next;
+        return next;
+      }
+      return prev;
     });
   }, [equipoLider]);
 
-  // LOGIN (INTEGRADO CON BACKEND — API Desktop v16)
+  // LOGIN (INTEGRADO CON BACKEND — API Desktop v17)
   const login = async (
     email: string,
     pass: string,
@@ -2351,12 +2581,17 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
         Logger.info(`Login exitoso`, { email });
 
-        // API Desktop v16: SuperAdmin recibe redirect `/admin/dashboard` (y is_leader: true),
-        // mientras TeamLeader recibe `/teamleader/home` (y is_leader: true).
+        // API Desktop v17:
+        // - SuperAdmin: redirect `/admin/dashboard` (is_leader: true)
+        // - TeamLeader: redirect `/teamleader/home` (is_leader: true)
+        // - Advisor_Trainee: redirect `/trainee/calendar` (training: true)
+        // - Training: redirect `/training/home` (training: true)
         const redirectPath =
           typeof data.redirect === "string" ? data.redirect.trim().toLowerCase() : "";
+        const isTrainingUser = data.training === true;
+        const isLeaderUser = !isTrainingUser && data.is_leader === true;
         const isAdminUser =
-          data.is_leader === true &&
+          isLeaderUser &&
           (redirectPath === "/admin" || redirectPath.startsWith("/admin/"));
 
         const user: Advisor = {
@@ -2364,8 +2599,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           nombre: data.name || "",
           email: email,
           token: data.token,
-          training: data.training === true,
-          isLider: data.is_leader === true,
+          training: isTrainingUser,
+          isLider: isLeaderUser,
           isAdmin: isAdminUser,
         };
 
@@ -2442,14 +2677,21 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
   const logout = async () => {
     Logger.info(`Usuario hizo logout`);
-    // API v15/v16: Invalidar sesión en el servidor para todos los roles (incluyendo trainees)
-    if (advisor?.token && isOnline && advisor.id !== "DEV-MODE") {
+    // API v15–v17: Invalidar sesión en el servidor para todos los roles (incluyendo Advisor_Trainee y Training)
+    const activeAdvisor = advisorRef.current;
+    const tokenToInvalidate = activeAdvisor?.token;
+    const shouldNotifyServer = Boolean(
+      tokenToInvalidate && isOnline && activeAdvisor?.id !== "DEV-MODE"
+    );
+    advisorRef.current = null;
+
+    if (shouldNotifyServer && tokenToInvalidate) {
       try {
         await apiFetch(
           "/api/logout",
           {
             method: "POST",
-            headers: { Authorization: `Bearer ${advisor.token}` },
+            headers: { Authorization: `Bearer ${tokenToInvalidate}` },
           },
           { maxRetries: 1 }
         );
@@ -2460,9 +2702,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
 
     // Limpieza completa del estado de sesión en memoria (preservando clientes_db locales)
-    advisorRef.current = null;
     setAdvisor(null);
     setUserName("");
+    listaNubeRef.current = [];
     setListaNube([]);
     equipoLiderRef.current = [];
     setEquipoLider([]);
@@ -2474,22 +2716,23 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const validateSession = async (): Promise<boolean> => {
-    if (!advisor?.token) return false;
+    const activeAdvisor = advisorRef.current || advisor;
+    if (!activeAdvisor?.token) return false;
 
     // DEV MODE BYPASS
-    if (advisor.id === "DEV-MODE") return true;
+    if (activeAdvisor.id === "DEV-MODE") return true;
 
     // Sin conexión: permitir acceso offline (validado por límite de 7 días en init)
     if (!isOnline) return true;
 
     try {
-      // API Desktop v16: GET /api/me/access-status funciona para TODOS los roles
-      // (SuperAdmin, TeamLeader, Advisor y Advisor_Trainee), evitando el hack 422
+      // API Desktop v16–v17: GET /api/me/access-status funciona para TODOS los roles
+      // (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training), evitando el hack 422
       // de /api/profiles/new y el uso indebido del updater /app/d/u.json.
       const response = await apiFetch("/api/me/access-status", {
         method: "GET",
         headers: {
-          Authorization: `Bearer ${advisor.token}`,
+          Authorization: `Bearer ${activeAdvisor.token}`,
         },
       });
 
@@ -2497,7 +2740,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       if (response.status === 404 || response.status === 401 || response.status === 403) {
         Logger.warn(`Validación de sesión fallida (token revocado/vencido)`, {
           status: response.status,
-          email: advisor.email,
+          email: activeAdvisor.email,
         });
         Alert.alert(
           "Error de Autenticación",
@@ -2532,7 +2775,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
       Logger.info(`Sesión validada correctamente`, {
         status: response.status,
-        email: advisor.email,
+        email: activeAdvisor.email,
         urlSolicitada: "/api/me/access-status",
         metodo: "GET",
       });
@@ -2565,7 +2808,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     const activeAdvisor = advisorRef.current || advisor;
     if (!activeAdvisor?.token) return;
 
-    // API v16: Advisor_Trainee nunca puede llamar a /api/profile-advisors ni /api/team
+    // API v16–v17: Advisor_Trainee y Training nunca pueden llamar a /api/profile-advisors ni /api/team
     if (activeAdvisor.training) {
       setIsLider(false);
       updateEquipoLider([]);
@@ -2739,6 +2982,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         yearsFaltantes: 0,
         costoProyectado: 0,
         ahorroAnual: 0,
+        incluirAnalisis: true,
       },
     ]);
   const removeHijo = (id: string) =>
@@ -2823,42 +3067,78 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       notas,
       piramideLevels,
     };
-    let nuevaLista = [...listaClientes];
+    let nuevaLista = [...listaClientesRef.current];
+    const activeClientId = currentClientIdRef.current;
+    const activeServerId = currentServerIdRef.current;
 
-    // Buscar el prospecto original para preservar el asesor asignado original (excepción SuperAdmin v16)
-    const prospectoOriginal = currentClientId
-      ? listaClientes.find((c) => c.id === currentClientId) ||
-        listaNube.find((c) => c.id === currentClientId)
-      : null;
+    // Buscar el prospecto original en local O nube (por ID local o por serverId) para preservar
+    // asesorAsignado y fechaCreacion incluso tras un Rescue Mode parcial que lo movió a la nube.
+    const prospectoOriginal =
+      (activeClientId
+        ? listaClientesRef.current.find((c) => c.id === activeClientId) ||
+        listaNubeRef.current.find((c) => c.id === activeClientId)
+        : null) ||
+      (activeServerId
+        ? listaClientesRef.current.find((c) => c.serverId === activeServerId) ||
+        listaNubeRef.current.find(
+          (c) => c.serverId === activeServerId || c.id === activeServerId
+        )
+        : null);
+
+    // Respaldo adicional en adnAdvisorMapRef por serverId (evita perder advisor_id y crear duplicados
+    // si se re-guarda un ADN recién sincronizado antes de que listaNube refresque desde el servidor)
+    const effectiveOriginalServerId = prospectoOriginal?.serverId || activeServerId || undefined;
+    const fallbackMappedAdvisor = effectiveOriginalServerId
+      ? adnAdvisorMapRef.current[effectiveOriginalServerId]
+      : undefined;
+    const originalAsesorCandidate =
+      prospectoOriginal?.asesorAsignado || fallbackMappedAdvisor;
 
     const resolvedOriginalAsesor = hydrateAsesorAsignado(
-      prospectoOriginal?.asesorAsignado,
-      prospectoOriginal?.serverId || currentServerId || undefined
+      originalAsesorCandidate,
+      effectiveOriginalServerId
     );
-    // Para ADNs existentes priorizar su asesor original; solo usar asesorSeleccionadoGlobal en ADNs nuevos
-    const asesorFinal = prospectoOriginal
+    // Para ADNs existentes (locales o ya en nube con serverId) priorizar SIEMPRE su asesor original;
+    // solo usar asesorSeleccionadoGlobal para ADNs genuinamente nuevos.
+    const isExistingClient = Boolean(prospectoOriginal || activeServerId);
+    const asesorFinal = isExistingClient
       ? resolvedOriginalAsesor
       : asesorSeleccionadoGlobal || undefined;
 
+    const estatusInicial =
+      estadoOverride ||
+      prospectoOriginal?.estatusAdquisicion ||
+      (prospectoOriginal?.estatusCierre ? "cierre" : "en_espera");
+    const polizasIniciales =
+      polizasOverride ||
+      prospectoOriginal?.tiposCierre ||
+      (prospectoOriginal?.tipoCierre ? [prospectoOriginal.tipoCierre] : []);
+
+    const activeAdvisor = advisorRef.current || advisor;
+
     // 1. Crear Objeto Cliente
     const nuevoClienteObj: ClienteGuardado = {
-      id: currentClientId || Date.now().toString(),
-      serverId: currentServerId || undefined,
+      id: activeClientId || Date.now().toString(),
+      serverId: effectiveOriginalServerId,
       nombre: nombreCliente,
       fechaCreacion: prospectoOriginal ? prospectoOriginal.fechaCreacion : new Date().toLocaleDateString("es-MX"),
-      estatusAdquisicion: estadoOverride || "en_espera",
-      tiposCierre: polizasOverride || [],
+      estatusAdquisicion: estatusInicial,
+      tiposCierre: polizasIniciales,
       accompanimentStatus: acompOverride || (prospectoOriginal ? prospectoOriginal.accompanimentStatus : "unaccompanied"),
       asesorAsignado: asesorFinal,
-      sincronizado: advisor?.training ? true : false, // Los ADNs de práctica nacen 'sincronizados' para que el motor de red los ignore para siempre
+      sincronizado: activeAdvisor?.training ? true : false, // Los ADNs de práctica nacen 'sincronizados' para que el motor de red los ignore para siempre
       data: dataSnapshot,
     };
-    if (estadoOverride === "cierre") nuevoClienteObj.estatusCierre = true;
-    if (polizasOverride && polizasOverride.length > 0) nuevoClienteObj.tipoCierre = polizasOverride[0];
+    if (estatusInicial === "cierre") nuevoClienteObj.estatusCierre = true;
+    if (polizasIniciales.length > 0) nuevoClienteObj.tipoCierre = polizasIniciales[0];
 
     // 2. Insertar o Actualizar
-    if (currentClientId) {
-      const index = nuevaLista.findIndex((c) => c.id === currentClientId);
+    if (activeClientId || activeServerId) {
+      const index = nuevaLista.findIndex(
+        (c) =>
+          (activeClientId && c.id === activeClientId) ||
+          (activeServerId && c.serverId === activeServerId)
+      );
       if (index >= 0) {
         // Mantenemos estatus anterior (legacy o nuevo), reseteamos sincronizado
         nuevoClienteObj.estatusCierre = estadoOverride === "cierre" ? true : nuevaLista[index].estatusCierre;
@@ -2873,21 +3153,21 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           (nuevaLista[index].tipoCierre ? [nuevaLista[index].tipoCierre] : []);
 
         // Preservar metadatos vitales para evitar duplicados y pérdida de advisor_id
-        nuevoClienteObj.serverId = nuevaLista[index].serverId || currentServerId || undefined;
+        nuevoClienteObj.serverId = nuevaLista[index].serverId || effectiveOriginalServerId;
         nuevoClienteObj.fechaCreacion = nuevaLista[index].fechaCreacion;
         nuevoClienteObj.asesorAsignado = hydrateAsesorAsignado(
-          nuevaLista[index].asesorAsignado,
+          nuevaLista[index].asesorAsignado || originalAsesorCandidate,
           nuevoClienteObj.serverId
         );
 
         nuevaLista[index] = nuevoClienteObj;
       } else {
         nuevaLista.push(nuevoClienteObj);
-        setCurrentClientId(nuevoClienteObj.id);
+        updateCurrentClientId(nuevoClienteObj.id);
       }
     } else {
       nuevaLista.push(nuevoClienteObj);
-      setCurrentClientId(nuevoClienteObj.id);
+      updateCurrentClientId(nuevoClienteObj.id);
       if (asesorSeleccionadoGlobal) {
         setAsesorSeleccionadoGlobal(null);
       }
@@ -2897,16 +3177,19 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       rememberAdnAdvisor(nuevoClienteObj.serverId, nuevoClienteObj.asesorAsignado);
     }
 
+    listaClientesRef.current = nuevaLista;
     setListaClientes(nuevaLista);
     await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
-    setSyncStatus("pending"); // Activa alerta visual
+    if (!activeAdvisor?.training) {
+      setSyncStatus("pending"); // Activa alerta visual
+    }
     showAlert("Prospecto guardado exitosamente.");
-    
+
     // Log detallado y completo de la estructura generada
-    Logger.info(`Prospecto guardado localmente`, { 
-      id: nuevoClienteObj.id, 
+    Logger.info(`Prospecto guardado localmente`, {
+      id: nuevoClienteObj.id,
       nombre: nuevoClienteObj.nombre,
-      objetoCompletoGuardado: nuevoClienteObj 
+      objetoCompletoGuardado: nuevoClienteObj
     });
 
     // Disparar sincronización automática pasando el contexto actualizado para evitar carrera
@@ -2935,6 +3218,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       }
       return c;
     });
+    listaClientesRef.current = nuevaLista;
     setListaClientes(nuevaLista);
     await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
   };
@@ -2948,11 +3232,12 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
 
     // 1. Intentar descargar el perfil completo desde el servidor
-    if (cloudMatch.serverId && isOnline && advisor?.token && !advisor.training && advisor.id !== "DEV-MODE") {
+    const activeAdvisor = advisorRef.current || advisor;
+    if (cloudMatch.serverId && isOnline && activeAdvisor?.token && !activeAdvisor.training && activeAdvisor.id !== "DEV-MODE") {
       try {
         const res = await apiFetch(`/api/profiles/${cloudMatch.serverId}`, {
           method: "GET",
-          headers: { Authorization: `Bearer ${advisor.token}` },
+          headers: { Authorization: `Bearer ${activeAdvisor.token}` },
         });
         if (res.ok) {
           const fullProfile = await res.json();
@@ -3015,13 +3300,14 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         }
         return c;
       });
+      listaClientesRef.current = nuevaLista;
       setListaClientes(nuevaLista);
       await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
       forceSync(nuevaLista);
     } else {
       // El prospecto solo existe en la nube (purgado de local).
       // Descargar sus datos completos primero para NO sobrescribir el perfil con campos vacíos.
-      const cloudMatch = listaNube.find((c) => c.id === id || c.serverId === id);
+      const cloudMatch = listaNubeRef.current.find((c) => c.id === id || c.serverId === id);
       if (cloudMatch) {
         const fullData = await hydrateCloudClientFullData(cloudMatch);
         if (!fullData) {
@@ -3040,18 +3326,21 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
             tiposPoliza && tiposPoliza.length > 0 ? tiposPoliza[0] : undefined,
           sincronizado: advisor?.training ? true : false, // Marcar para que se re-suba al servidor
         };
-        const nuevaLista = [...listaClientes, rematerialized];
+        const nuevaLista = [...listaClientesRef.current, rematerialized];
+        listaClientesRef.current = nuevaLista;
         setListaClientes(nuevaLista);
         await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
 
         // También actualizar listaNube para que la UI refleje el cambio inmediatamente
-        setListaNube((prev) =>
-          prev.map((c) =>
+        setListaNube((prev) => {
+          const next = prev.map((c) =>
             (c.id === id || c.serverId === id)
               ? { ...c, data: fullData, estatusAdquisicion: estadoEnums, tiposCierre: tiposPoliza || [] }
               : c
-          )
-        );
+          );
+          listaNubeRef.current = next;
+          return next;
+        });
         forceSync(nuevaLista);
       }
     }
@@ -3061,10 +3350,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     id: string,
     status: "unaccompanied" | "observation" | "demonstration"
   ) => {
-    const foundInLocal = listaClientes.some((c) => c.id === id);
+    const foundInLocal = listaClientesRef.current.some((c) => c.id === id);
 
     if (foundInLocal) {
-      const nuevaLista = listaClientes.map((c) => {
+      const nuevaLista = listaClientesRef.current.map((c) => {
         if (c.id === id) {
           return {
             ...c,
@@ -3074,12 +3363,13 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         }
         return c;
       });
+      listaClientesRef.current = nuevaLista;
       setListaClientes(nuevaLista);
       await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
       forceSync(nuevaLista);
     } else {
       // Cloud-only: descargar datos completos primero para evitar pérdida de datos al sincronizar
-      const cloudMatch = listaNube.find((c) => c.id === id || c.serverId === id);
+      const cloudMatch = listaNubeRef.current.find((c) => c.id === id || c.serverId === id);
       if (cloudMatch) {
         const fullData = await hydrateCloudClientFullData(cloudMatch);
         if (!fullData) {
@@ -3094,17 +3384,20 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           accompanimentStatus: status,
           sincronizado: advisor?.training ? true : false,
         };
-        const nuevaLista = [...listaClientes, rematerialized];
+        const nuevaLista = [...listaClientesRef.current, rematerialized];
+        listaClientesRef.current = nuevaLista;
         setListaClientes(nuevaLista);
         await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
 
-        setListaNube((prev) =>
-          prev.map((c) =>
+        setListaNube((prev) => {
+          const next = prev.map((c) =>
             (c.id === id || c.serverId === id)
               ? { ...c, data: fullData, accompanimentStatus: status }
               : c
-          )
-        );
+          );
+          listaNubeRef.current = next;
+          return next;
+        });
         forceSync(nuevaLista);
       }
     }
@@ -3147,14 +3440,15 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
   const cargarProspecto = async (cliente: ClienteGuardado) => {
     let d = cliente.data;
+    const activeAdvisor = advisorRef.current || advisor;
 
     // API v10+ — LAZY LOADING: Si es un perfil de la nube (sincronizado + serverId)
-    // y no tiene datos cargados aún, obtenerlos bajo demanda (nunca para trainees en v16).
+    // y no tiene datos cargados aún, obtenerlos bajo demanda (nunca para Advisor_Trainee ni Training en v16–v17).
     const hasData = d && Object.keys(d).length > 0 && d.perfil;
 
-    if (!hasData && cliente.serverId && !advisor?.training) {
+    if (!hasData && cliente.serverId && !activeAdvisor?.training) {
       // --- GUARDIA OFFLINE: Si no hay conexión o token, NO cargamos datos vacíos ---
-      if (!isOnline || !advisor?.token) {
+      if (!isOnline || !activeAdvisor?.token) {
         showAlert("Sin conexión a internet. No se pueden obtener los datos completos de este prospecto. Conéctate a internet e intenta de nuevo.");
         return; // Abortar — no modificamos ningún estado del formulario
       }
@@ -3164,7 +3458,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       try {
         const res = await apiFetch(`/api/profiles/${cliente.serverId}`, {
           method: "GET",
-          headers: { Authorization: `Bearer ${advisor.token}` },
+          headers: { Authorization: `Bearer ${activeAdvisor.token}` },
         });
 
         if (res.ok) {
@@ -3199,6 +3493,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                 setListaClientes((prev) => {
                   const alreadyInLocal = prev.some((c) => c.serverId === rescued.serverId);
                   const nextList = alreadyInLocal ? prev : [...prev, rescued];
+                  listaClientesRef.current = nextList;
                   storage.setItem("clientes_db", JSON.stringify(nextList)).catch(console.error);
                   return nextList;
                 });
@@ -3218,8 +3513,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               console.warn("[cargarProspecto] Servidor devolvió 200 pero sin datos completos para:", cliente.serverId);
               showAlert("Los datos completos de este prospecto no están disponibles en el servidor.");
               setAsesorSeleccionadoGlobal(null);
-              setCurrentClientId(cliente.id);
-              setCurrentServerId(cliente.serverId || null);
+              updateCurrentClientId(cliente.id);
+              updateCurrentServerId(cliente.serverId || null);
               setNombreCliente(cliente.nombre);
               const resumenReferidos = cliente.data?.referidos || [];
               setReferidos(resumenReferidos);
@@ -3250,13 +3545,15 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           }
 
           // Actualizar listaNube con los datos descargados para no volver a pedirlos
-          setListaNube((prev) =>
-            prev.map((c) => c.serverId === cliente.serverId ? {
+          setListaNube((prev) => {
+            const next = prev.map((c) => c.serverId === cliente.serverId ? {
               ...c,
               data: d,
               accompanimentStatus: fullProfile.accompaniment_status || c.accompanimentStatus || "unaccompanied"
-            } : c)
-          );
+            } : c);
+            listaNubeRef.current = next;
+            return next;
+          });
         } else if (res.status === 429) {
           showAlert("El servidor está ocupado (límite de peticiones). Intenta abrir el prospecto nuevamente en unos segundos.");
           return;
@@ -3285,10 +3582,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
 
     // Solo modificamos el estado del formulario si tenemos datos reales
-    setCurrentClientId(cliente.id);
-    setCurrentServerId(cliente.serverId || null);
+    updateCurrentClientId(cliente.id);
+    updateCurrentServerId(cliente.serverId || null);
     setNombreCliente(cliente.nombre);
-    setPerfil(d.perfil || initialPerfil);
+    setPerfil(d.perfil ? { ...initialPerfil, ...d.perfil, dependientes: Array.isArray(d.perfil.dependientes) ? d.perfil.dependientes : [] } : initialPerfil);
     setHijos(d.hijos || []);
     setJubilacion(d.jubilacion || initialJubilacion);
     setActivos(d.activos || initialActivos);
@@ -3317,42 +3614,71 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     // --- PASO 1: Resolver el serverId antes de modificar el estado ---
     // Buscamos primero en la lista local; si no está ahí, buscamos en listaNube
     // (un prospecto "solo nube" usa su serverId como id en el tablero).
-    const clienteLocal = listaClientes.find((c) => c.id === id);
-    const clienteNube = !clienteLocal ? listaNube.find((c) => c.id === id || c.serverId === id) : null;
+    const clienteLocal = listaClientesRef.current.find((c) => c.id === id);
+    const clienteNube = !clienteLocal ? listaNubeRef.current.find((c) => c.id === id || c.serverId === id) : null;
     const serverIdToDelete = clienteLocal?.serverId || clienteNube?.serverId || null;
+    const nombreEliminado = clienteLocal?.nombre || clienteNube?.nombre || "";
+
+    Logger.info(`Usuario eliminó prospecto`, {
+      id,
+      serverId: serverIdToDelete,
+      nombre: nombreEliminado,
+      eraLocal: Boolean(clienteLocal),
+      eraPendiente: Boolean(clienteLocal && !clienteLocal.sincronizado),
+      asesorAsignado: clienteLocal?.asesorAsignado || clienteNube?.asesorAsignado || null,
+    });
 
     // --- PASO 2: Borrado local inmediato (UX sin esperar al servidor) ---
     if (clienteLocal) {
-      const nuevaLista = listaClientes.filter((c) => c.id !== id);
+      const nuevaLista = listaClientesRef.current.filter((c) => c.id !== id);
+      listaClientesRef.current = nuevaLista;
       setListaClientes(nuevaLista);
       await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
-      if (currentClientId === id) {
-        nuevoAnalisis(true); // No mostrar "listo para nuevo prospecto"
-      }
+    }
+    if (
+      currentClientIdRef.current === id ||
+      (Boolean(serverIdToDelete) && currentServerIdRef.current === serverIdToDelete)
+    ) {
+      nuevoAnalisis(true); // No mostrar "listo para nuevo prospecto"
     }
 
     // --- PASO 3: Notificar al servidor si el prospecto tiene serverId
     //     y el usuario tiene sesión activa y no está en modo capacitación ---
-    if (serverIdToDelete && advisor?.token && !advisor.training) {
+    const activeAdvisor = advisorRef.current || advisor;
+    if (serverIdToDelete && activeAdvisor?.token && !activeAdvisor.training) {
       try {
         const res = await apiFetch(`/api/profiles/${serverIdToDelete}`, {
           method: "DELETE",
-          headers: { Authorization: `Bearer ${advisor.token}` },
+          headers: { Authorization: `Bearer ${activeAdvisor.token}` },
         });
 
         if (res.ok || res.status === 404) {
           // 200 = eliminado en servidor. 404 = ya no existía. Ambos son éxito.
-          setListaNube((prev) => prev.filter((c) => c.serverId !== serverIdToDelete));
+          setListaNube((prev) => {
+            const next = prev.filter((c) => c.serverId !== serverIdToDelete);
+            listaNubeRef.current = next;
+            return next;
+          });
           setTimeout(() => showAlert("Prospecto eliminado exitosamente."), 100);
         } else if (res.status === 401 || res.status === 403) {
           // Token inválido o expirado — forzar logout
+          Logger.warn(`Eliminación rechazada por el servidor (Sesión inválida)`, {
+            status: res.status,
+            serverId: serverIdToDelete,
+          });
           await logout();
         } else if (res.status === 429) {
+          Logger.warn(`Eliminación limitada por 429`, { serverId: serverIdToDelete });
           setTimeout(() => showAlert("Prospecto eliminado localmente. El servidor estuvo ocupado (429); intenta refrescar tus ADNs."), 100);
         } else {
+          Logger.warn(`Eliminación en servidor devolvió status inesperado`, {
+            status: res.status,
+            serverId: serverIdToDelete,
+          });
           setTimeout(() => showAlert("Prospecto eliminado localmente. No se pudo confirmar la eliminación en el servidor, intenta sincronizar."), 100);
         }
-      } catch {
+      } catch (e) {
+        Logger.warn(`Error de red al eliminar prospecto en servidor`, { serverId: serverIdToDelete, error: e });
         setTimeout(() => showAlert("Prospecto eliminado de tu dispositivo. Sin conexión: el servidor será notificado cuando recuperes internet."), 100);
       }
     } else {
@@ -3365,8 +3691,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     // Si reseteamos para un nuevo perfil, eliminamos el draft temporal
     storage.removeItem("draft_prospect_v1").catch(console.error);
 
-    setCurrentClientId(null);
-    setCurrentServerId(null);
+    updateCurrentClientId(null);
+    updateCurrentServerId(null);
     setNombreCliente("");
     setPerfil(initialPerfil);
     setHijos([]);
@@ -3416,7 +3742,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       }
 
       // Agregamos o reemplazamos sobre la lista actual base
-      let nuevaLista = [...listaClientes];
+      let nuevaLista = [...listaClientesRef.current];
       let agregados = 0;
 
       for (const cImport of clientesValidos) {
@@ -3432,6 +3758,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         }
       }
 
+      listaClientesRef.current = nuevaLista;
       setListaClientes(nuevaLista);
       await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
 

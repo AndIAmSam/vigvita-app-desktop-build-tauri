@@ -146,6 +146,7 @@ export default function DocsScreen() {
 
                         <Text style={styles.docSubtitle}>Gestión de Hijos</Text>
                         <Text style={styles.docText}>
+                            • <Text style={styles.bold}>Casilla "Incluir en análisis educativo":</Text> Permite activar o desactivar el análisis por hijo de forma individual (ideal cuando un hijo mayor ya concluyó sus estudios, pero sigue registrado como dependiente).{'\n'}
                             • <Text style={styles.bold}>Botón "Agregar Hijo":</Text> Crea una tarjeta de proyección nueva.{'\n'}
                             • <Text style={styles.bold}>Campo "Edad Actual":</Text> Al ingresarla, el sistema resta automáticamente este número de 18 y llena el campo de solo lectura <Text style={styles.highlight}>"Años Faltantes"</Text>.{'\n'}
                             • <Text style={styles.bold}>Selector "Universidad Destino":</Text> Menú desplegable con universidades precargadas. Al elegir una, el sistema busca en la base de datos el costo actual y le aplica la inflación proyectada hasta el año en que el hijo cumpla 18 años.

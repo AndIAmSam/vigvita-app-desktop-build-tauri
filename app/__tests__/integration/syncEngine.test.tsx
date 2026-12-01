@@ -892,4 +892,252 @@ describe('Sync Engine — forceSync', () => {
     expect(ctx.advisor).not.toBeNull();
     expect(ctx.listaClientes.find((c: any) => c.id === 'heal-1')).toBeUndefined();
   });
+
+  it('Rescue Mode parcial (Bug #1): inserta inmediatamente rescatados en listaNube, respalda en archivo muerto y programa fetchSincronizadosNube', async () => {
+    const gabyUuid = 'b6001976-7a37-11f1-ae78-0ef2cf235309';
+    const joseUuid = '4d379d95-da0e-11f1-8708-0ef2cf235309';
+    const ricardo1Uuid = '12232201-754e-41f1-8708-0ef2cf235309';
+    const ricardo2Uuid = '16af8cd8-754e-41f1-8708-0ef2cf235309';
+    const leaderUser = { ...FIXTURES.ADVISOR, isLider: true };
+
+    const mockStorage = require('@react-native-async-storage/async-storage');
+    mockStorage.getItem.mockImplementation(async (key: string) => {
+      if (key === 'advisor_session') return JSON.stringify(FIXTURES.SESSION(leaderUser));
+      if (key === 'clientes_db') {
+        return JSON.stringify([
+          FIXTURES.PENDING_CLIENT({
+            id: 'fernando-local',
+            nombre: 'Fernando Lopez',
+            asesorAsignado: { id: gabyUuid, nombre: 'GABRIELA VELEZ' },
+          }),
+          FIXTURES.PENDING_CLIENT({
+            id: 'ricardo-1-local',
+            nombre: 'Ricardo Uno',
+          }),
+          FIXTURES.PENDING_CLIENT({
+            id: 'ricardo-2-local',
+            nombre: 'Ricardo Dos',
+            asesorAsignado: { id: joseUuid, nombre: 'JOSE FRANCISCO' },
+          }),
+        ]);
+      }
+      return null;
+    });
+
+    root = await mountProvider();
+    await act(async () => { jest.runAllTimers(); });
+
+    let cloudRefreshCalls = 0;
+    global.fetch = jest.fn((url: string, opts?: any) => {
+      if (url.includes('/api/profile-advisors')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ advisors: [{ id: joseUuid, name: 'JOSE FRANCISCO' }] }),
+        });
+      }
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        const body = JSON.parse(opts.body);
+        // Batch mixto con Fernando → 403
+        if (body.clients.some((c: any) => c.advisor_id === gabyUuid)) {
+          return Promise.resolve({
+            ok: false,
+            status: 403,
+            headers: new Map([['content-type', 'application/json']]),
+            text: () => Promise.resolve(JSON.stringify({ error: 'not_authorized_for_advisor' })),
+            json: () => Promise.resolve({ error: 'not_authorized_for_advisor' }),
+          });
+        }
+        const single = body.clients[0];
+        if (single.name === 'Ricardo Uno') {
+          return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ data: [ricardo1Uuid] }) });
+        }
+        if (single.name === 'Ricardo Dos') {
+          return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ data: [ricardo2Uuid] }) });
+        }
+      }
+      if (url.includes('/api/profiles') && !url.includes('/api/profiles/') && (!opts?.method || opts.method === 'GET')) {
+        cloudRefreshCalls++;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            profiles: [
+              { id: ricardo1Uuid, client_name: 'Ricardo Uno', status: 'pending', created_at: '2026-11-20T00:00:00Z' },
+              { id: ricardo2Uuid, client_name: 'Ricardo Dos', status: 'pending', created_at: '2026-11-20T00:00:00Z', relationship: { created_for: 'JOSE FRANCISCO' } },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ profiles: [] }) });
+    }) as jest.Mock;
+
+    const scheduled500Callbacks: Array<() => void> = [];
+    const origSetTimeout = global.setTimeout;
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: any, delay?: any, ...args: any[]) => {
+      if (delay === 500) {
+        scheduled500Callbacks.push(() => fn(...args));
+        return 888888 as any;
+      }
+      return origSetTimeout(fn, delay, ...args);
+    }) as any);
+
+    try {
+      let result = '';
+      await act(async () => {
+        result = await ctx.forceSync();
+      });
+
+      expect(result).toContain('parcial');
+      // 1. Cero desaparición inmediata: ambos Ricardos YA están en listaNube antes incluso del GET /api/profiles
+      const nubeR1 = ctx.listaNube.find((c: any) => c.serverId === ricardo1Uuid);
+      const nubeR2 = ctx.listaNube.find((c: any) => c.serverId === ricardo2Uuid);
+      expect(nubeR1).toBeDefined();
+      expect(nubeR1?.data?.perfil).toBeDefined();
+      expect(nubeR2).toBeDefined();
+      expect(nubeR2?.asesorAsignado?.id).toBe(joseUuid);
+
+      // 2. Fernando (fallido) permanece seguro en local; Ricardos ya salieron de pendientes
+      expect(ctx.listaClientes.map((c: any) => c.id)).toEqual(['fernando-local']);
+
+      // 3. Respaldo redundante en clientes_archive_db contiene a ambos Ricardos con su data completa
+      const archiveCalls = mockStorage.setItem.mock.calls.filter((c: any) => c[0] === 'clientes_archive_db');
+      expect(archiveCalls.length).toBeGreaterThan(0);
+      const archived = JSON.parse(archiveCalls[archiveCalls.length - 1][1]);
+      expect(archived.some((a: any) => a.serverId === ricardo1Uuid && a.data?.perfil)).toBe(true);
+      expect(archived.some((a: any) => a.serverId === ricardo2Uuid && a.data?.perfil)).toBe(true);
+
+      // 4. fetchSincronizadosNube SÍ fue programado tras sincronización parcial
+      expect(scheduled500Callbacks.length).toBeGreaterThanOrEqual(1);
+      await act(async () => {
+        scheduled500Callbacks[scheduled500Callbacks.length - 1]();
+        await new Promise((r) => origSetTimeout(r, 30));
+      });
+      expect(cloudRefreshCalls).toBe(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it('Rescue Mode 201 sin UUID para prospecto nuevo conserva copia local (cero pérdida silenciosa)', async () => {
+    const blockedAdvisor = 'b6001976-7a37-11f1-ae78-0ef2cf235309';
+    root = await mountWithRealAdvisor({
+      'clientes_db': JSON.stringify([
+        FIXTURES.PENDING_CLIENT({ id: 'err-403', nombre: 'Bloqueado', asesorAsignado: { id: blockedAdvisor, nombre: 'Bloq' } }),
+        FIXTURES.PENDING_CLIENT({ id: 'new-no-uuid', serverId: undefined, nombre: 'Nuevo Sin UUID' }),
+      ]),
+    });
+
+    global.fetch = jest.fn((url: string, opts?: any) => {
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        const body = JSON.parse(opts.body);
+        if (body.clients.some((c: any) => c.advisor_id === blockedAdvisor)) {
+          return Promise.resolve({
+            ok: false,
+            status: 403,
+            headers: new Map([['content-type', 'application/json']]),
+            text: () => Promise.resolve(JSON.stringify({ error: 'not_authorized_for_advisor' })),
+            json: () => Promise.resolve({ error: 'not_authorized_for_advisor' }),
+          });
+        }
+        // Servidor devuelve 201 con data vacío para un cliente nuevo (sin sentServerId)
+        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ data: [] }) });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ profiles: [] }) });
+    }) as jest.Mock;
+
+    await act(async () => {
+      await ctx.forceSync();
+    });
+
+    // Ninguno debe haberse borrado silenciosamente de clientes_db
+    expect(ctx.listaClientes.find((c: any) => c.id === 'new-no-uuid')).toBeDefined();
+    expect(ctx.listaClientes.find((c: any) => c.id === 'err-403')).toBeDefined();
+  });
+
+  it('Guardar nuevo prospecto actualiza currentServerId vía ref sin stale closure en forceSync inmediato', async () => {
+    const createdUuid = '99999999-aaaa-4bbb-8ccc-dddddddddddd';
+    root = await mountWithRealAdvisor();
+
+    global.fetch = jest.fn((url: string, opts?: any) => {
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ data: [createdUuid] }) });
+      }
+      if (url.includes(`/api/profiles/${createdUuid}`)) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ data: JSON.stringify(FIXTURES.FULL_SERVER_DATA()) }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ profiles: [] }) });
+    }) as jest.Mock;
+
+    act(() => {
+      ctx.setNombreCliente('Prospecto Recién Creado');
+    });
+
+    await act(async () => {
+      await ctx.guardarProspecto();
+      // Permitir que el forceSync lanzado inmediatamente dentro de guardarProspecto complete (rawFirstDelayMs=10ms)
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(ctx.currentClientId).toBeTruthy();
+    expect(ctx.currentServerId).toBe(createdUuid);
+    expect(ctx.listaNube.some((c: any) => c.serverId === createdUuid)).toBe(true);
+  });
+
+  it('API v17 — Rol Training con pendientes locales previos mantiene syncStatus="synced" y nunca llama a /api/profiles/new', async () => {
+    const mockStorage = require('@react-native-async-storage/async-storage');
+    mockStorage.getItem.mockImplementation(async (key: string) => {
+      if (key === 'clientes_db') {
+        return JSON.stringify([FIXTURES.PENDING_CLIENT({ id: 'prev-pending-1', nombre: 'Pendiente Previo' })]);
+      }
+      return null;
+    });
+
+    const calledUrls: string[] = [];
+    global.fetch = jest.fn((url: string) => {
+      calledUrls.push(url);
+      if (url.includes('/api/login')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            token: 'training-tok-v17',
+            name: 'Equipo Capacitación',
+            redirect: '/training/home',
+            training: true,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ access_expires_at: null }) });
+    }) as jest.Mock;
+
+    root = await mountProvider();
+    await act(async () => { jest.runAllTimers(); });
+
+    await act(async () => {
+      await ctx.login('equipo.training@vigvita.com', 'secret');
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(ctx.advisor.training).toBe(true);
+    expect(ctx.syncStatus).toBe('synced');
+
+    let syncResult = '';
+    await act(async () => {
+      syncResult = await ctx.forceSync();
+    });
+    await act(async () => { jest.runAllTimers(); });
+
+    expect(syncResult).toContain('Capacitación');
+    expect(ctx.syncStatus).toBe('synced');
+    expect(calledUrls.some((u) => u.includes('/api/profiles'))).toBe(false);
+    expect(calledUrls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    expect(calledUrls.some((u) => u.includes('/api/team'))).toBe(false);
+    // El prospecto local previo se conserva intacto
+    expect(ctx.listaClientes.find((c: any) => c.id === 'prev-pending-1')).toBeDefined();
+  });
 });

@@ -339,4 +339,42 @@ describe('Advanced Client Operations', () => {
 
     root.unmount();
   });
+
+  it('borrarCliente registra auditoría en Logger.info al eliminar un ADN local pendiente', async () => {
+    const { Logger } = require('../../utils/logger');
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    act(() => {
+      ctx.setNombreCliente('ADN Pendiente Auditado');
+    });
+    await act(async () => {
+      await ctx.guardarProspecto();
+    });
+
+    const localId = ctx.listaClientes[0].id;
+    (Logger.info as jest.Mock).mockClear();
+
+    await act(async () => {
+      await ctx.borrarCliente(localId);
+    });
+
+    expect(Logger.info).toHaveBeenCalledWith(
+      'Usuario eliminó prospecto',
+      expect.objectContaining({
+        id: localId,
+        nombre: 'ADN Pendiente Auditado',
+        eraLocal: true,
+        eraPendiente: true,
+      })
+    );
+
+    root.unmount();
+  });
 });

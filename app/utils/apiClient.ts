@@ -1,5 +1,5 @@
 /**
- * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v16.
+ * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v17.
  *
  * Responsabilidades:
  * - Centralizar la URL base (todos los `/api/*` responden solo en https://panel.vigvita.com.mx).

@@ -172,4 +172,61 @@ describe('PDF Generator Utility', () => {
       global.alert = origAlert;
     }
   });
+
+  it('Excluye hijos con incluirAnalisis: false de Planeación Educativa pero los conserva en Dependientes (asesor)', async () => {
+    const mixedData = {
+      ...fullData,
+      perfil: {
+        ...fullData.perfil,
+        dependientes: [
+          { id: 'dep-1', nombre: 'Carlos Mayor', edad: '24', parentesco: 'Hijo(a)', notas: 'Ya graduado' },
+          { id: 'dep-2', nombre: 'Sofía Pequeña', edad: '6', parentesco: 'Hijo(a)', notas: '' },
+        ],
+      },
+      hijos: [
+        { id: 'dep-1', nombre: 'Carlos Mayor', edad: '24', universidad: 'ITESM', yearsFaltantes: 0, costoProyectado: 999999, ahorroAnual: 999999, incluirAnalisis: false },
+        { id: 'dep-2', nombre: 'Sofía Pequeña', edad: '6', universidad: 'UVM', yearsFaltantes: 12, costoProyectado: 600000, ahorroAnual: 50000, incluirAnalisis: true },
+      ],
+      totales: {
+        educacionAnual: 1049999, // incluso si viniera sin filtrar, el generador recalcula solo activos
+      },
+    };
+
+    await generatePDF(mixedData, 'asesor');
+
+    const html = (Print.printToFileAsync as jest.Mock).mock.calls[0][0].html as string;
+
+    // En 0. Perfil del Cliente -> Dependientes deben aparecer AMBOS
+    const eduSectionIdx = html.indexOf('1. Planeación Educativa');
+    const profileSection = html.slice(0, eduSectionIdx);
+    const eduSection = html.slice(eduSectionIdx, html.indexOf('2. Proyección de Retiro'));
+
+    expect(profileSection).toContain('Carlos Mayor');
+    expect(profileSection).toContain('Sofía Pequeña');
+
+    // En 1. Planeación Educativa debe aparecer SOLO Sofía y su total ($50,000.00)
+    expect(eduSection).not.toContain('Carlos Mayor');
+    expect(eduSection).not.toContain('999,999');
+    expect(eduSection).toContain('Sofía Pequeña');
+    expect(eduSection).toContain('50,000.00');
+  });
+
+  it('Muestra mensaje vacío y total $0.00 en Planeación Educativa cuando todos los hijos están deshabilitados', async () => {
+    const allDisabledData = {
+      ...fullData,
+      hijos: [
+        { id: 'dep-1', nombre: 'Carlos Mayor', edad: '24', universidad: 'ITESM', yearsFaltantes: 0, costoProyectado: 800000, ahorroAnual: 800000, incluirAnalisis: false },
+      ],
+      totales: { educacionAnual: 800000 },
+    };
+
+    await generatePDF(allDisabledData, 'cliente');
+
+    const html = (Print.printToFileAsync as jest.Mock).mock.calls[0][0].html as string;
+    const eduSection = html.slice(html.indexOf('1. Planeación Educativa'), html.indexOf('2. Proyección de Retiro'));
+
+    expect(eduSection).not.toContain('Carlos Mayor');
+    expect(eduSection).toContain('Sin hijos incluidos en el análisis educativo.');
+    expect(eduSection).toContain('$0.00');
+  });
 });
