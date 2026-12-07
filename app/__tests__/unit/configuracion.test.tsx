@@ -1,5 +1,5 @@
 /**
- * Unit Test: ConfiguracionScreen (API Desktop v18 — Enviar Reporte de Soporte)
+ * Unit Test: ConfiguracionScreen (API Desktop v19 — Enviar Reporte de Soporte)
  *
  * Verifica:
  * - Eliminación completa de "Descargar registros (Logs)" y contraseña interna.
@@ -60,7 +60,7 @@ const findButtonByLabel = (root: any, label: string) =>
         .some((t: any) => extractText(t.props.children).trim() === label)
     );
 
-describe('ConfiguracionScreen (API Desktop v18)', () => {
+describe('ConfiguracionScreen (API Desktop v19)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockFinancialData.isOnline = true;

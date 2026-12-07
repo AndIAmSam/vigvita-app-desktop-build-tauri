@@ -1,12 +1,17 @@
 /**
- * Telemetría e identidad persistente del dispositivo para VigADN Desktop API v18.
+ * Telemetría de dispositivo y almacenamiento secreto de `device_token` por cuenta
+ * para VigADN Desktop API v19.
  *
  * Responsabilidades:
- * - Generar y persistir `device_id` (UUID v4) una sola vez por instalación.
- *   NUNCA se elimina al cerrar sesión (`logout`) ni al expirar credenciales.
+ * - Guardar el `device_token` (64 caracteres hexadecimales) emitido por el servidor en
+ *   `POST /api/login?api=true` en el mismo almacenamiento donde vive el token de sesión
+ *   (`localforage` en Web, `AsyncStorage` en iOS/Android), indexado por cuenta normalizada
+ *   para que múltiples usuarios en el mismo equipo no se sobrescriban.
+ * - NUNCA generar un `device_token` en el cliente: si la cuenta no tiene uno, se omite.
+ * - Tratar `device_token` como secreto: nunca reflejarlo en `window.localStorage`, nunca
+ *   exponerlo en UI, logs ni reportes (`POST /api/app-reports`).
  * - Resolver `os` (máx. 50 chars), `app_version` (máx. 32 chars) y `device_name` (máx. 100 chars)
  *   de forma precisa en Web/Desktop, iOS/iPadOS y Android sin dependencias nativas adicionales.
- * - Aislar completamente errores de lectura/storage para que el login jamás falle por telemetría.
  */
 
 import { Platform } from "react-native";
@@ -14,12 +19,15 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import localforage from "localforage";
 import Constants from "expo-constants";
 import { APP_VERSION } from "../constants/AppInfo";
-import { generateUuidV4, isValidUuid, truncateToChars } from "./utf8";
+import { truncateToChars } from "./utf8";
 
-export const DEVICE_ID_STORAGE_KEY = "vigadn_device_id";
+export const DEVICE_TOKENS_STORAGE_KEY = "vigadn_device_tokens";
+export const LEGACY_DEVICE_ID_STORAGE_KEY = "vigadn_device_id";
 export const MAX_DEVICE_NAME_CHARS = 100;
 export const MAX_OS_CHARS = 50;
 export const MAX_APP_VERSION_CHARS = 32;
+
+const DEVICE_TOKEN_REGEX = /^[0-9a-f]{64}$/i;
 
 const ANDROID_API_TO_VERSION: Record<number, string> = {
   36: "16",
@@ -41,7 +49,7 @@ const ANDROID_API_TO_VERSION: Record<number, string> = {
 };
 
 export interface LoginDevicePayload {
-  device_id?: string;
+  device_token?: string;
   device_name?: string;
   os?: string;
   app_version?: string;
@@ -50,115 +58,139 @@ export interface LoginDevicePayload {
 export interface AppReportDeviceMetadata {
   app_version: string;
   os: string;
-  device_id: string;
 }
 
-let cachedDeviceId: string | null = null;
-let inFlightDeviceIdPromise: Promise<string> | null = null;
+// Cola serializada para evitar condiciones de carrera en read-modify-write del mapa por cuenta
+let tokenWriteQueue: Promise<void> = Promise.resolve();
 
 /**
- * Limpia el caché en memoria (exclusivamente para pruebas unitarias/integración).
+ * Reinicia estado interno en memoria (exclusivamente para pruebas unitarias/integración).
  */
 export const _resetDeviceInfoCacheForTests = () => {
-  cachedDeviceId = null;
-  inFlightDeviceIdPromise = null;
+  tokenWriteQueue = Promise.resolve();
 };
 
 const isWebPlatform = (): boolean =>
   typeof Platform !== "undefined" && Platform?.OS === "web";
 
-const readWebLocalStorage = (key: string): string | null => {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage.getItem(key);
-    }
-  } catch {
-    // Modo privado o sandbox sin localStorage
-  }
-  return null;
+/**
+ * Normaliza el correo electrónico usado como clave por cuenta.
+ */
+export const normalizeAccountKey = (email: string): string =>
+  typeof email === "string" ? email.trim().toLowerCase() : "";
+
+/**
+ * Verifica que un valor sea un `device_token` válido emitido por el servidor
+ * (64 caracteres hexadecimales).
+ */
+export const isValidDeviceToken = (value: unknown): value is string => {
+  if (typeof value !== "string") return false;
+  return DEVICE_TOKEN_REGEX.test(value.trim());
 };
 
-const writeWebLocalStorage = (key: string, value: string): void => {
+const readDeviceTokensMap = async (): Promise<Record<string, string>> => {
   try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(key, value);
-    }
-  } catch {
-    // Ignorar error de cuota o restricciones del navegador
-  }
-};
+    const raw = isWebPlatform()
+      ? await localforage.getItem<string>(DEVICE_TOKENS_STORAGE_KEY)
+      : await AsyncStorage.getItem(DEVICE_TOKENS_STORAGE_KEY);
 
-const readStoredDeviceId = async (): Promise<string | null> => {
-  try {
-    if (isWebPlatform()) {
-      const fromForage = await localforage.getItem<string>(DEVICE_ID_STORAGE_KEY);
-      if (typeof fromForage === "string" && isValidUuid(fromForage)) {
-        const normalized = fromForage.trim().toLowerCase();
-        writeWebLocalStorage(DEVICE_ID_STORAGE_KEY, normalized);
-        return normalized;
+    if (typeof raw !== "string" || !raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+
+    const clean: Record<string, string> = Object.create(null);
+    for (const [key, value] of Object.entries(parsed)) {
+      const normalizedKey = normalizeAccountKey(key);
+      if (normalizedKey && isValidDeviceToken(value)) {
+        clean[normalizedKey] = value.trim();
       }
-      const fromLocalStorage = readWebLocalStorage(DEVICE_ID_STORAGE_KEY);
-      if (typeof fromLocalStorage === "string" && isValidUuid(fromLocalStorage)) {
-        const normalized = fromLocalStorage.trim().toLowerCase();
-        await localforage.setItem(DEVICE_ID_STORAGE_KEY, normalized).catch(() => {});
-        return normalized;
-      }
-      return null;
     }
-
-    const fromAsync = await AsyncStorage.getItem(DEVICE_ID_STORAGE_KEY);
-    if (typeof fromAsync === "string" && isValidUuid(fromAsync)) {
-      return fromAsync.trim().toLowerCase();
-    }
-    return null;
+    return clean;
   } catch {
-    return null;
+    return Object.create(null);
   }
 };
 
-const persistDeviceId = async (uuid: string): Promise<void> => {
+const writeDeviceTokensMap = async (map: Record<string, string>): Promise<void> => {
   try {
+    const serialized = JSON.stringify(map);
     if (isWebPlatform()) {
-      writeWebLocalStorage(DEVICE_ID_STORAGE_KEY, uuid);
-      await localforage.setItem(DEVICE_ID_STORAGE_KEY, uuid);
+      await localforage.setItem(DEVICE_TOKENS_STORAGE_KEY, serialized);
     } else {
-      await AsyncStorage.setItem(DEVICE_ID_STORAGE_KEY, uuid);
+      await AsyncStorage.setItem(DEVICE_TOKENS_STORAGE_KEY, serialized);
     }
   } catch {
-    // No propagar error de escritura para no bloquear el arranque ni el login
+    // Nunca propagar error de escritura para no bloquear el login
   }
 };
 
 /**
- * Devuelve el UUID v4 único de esta instalación de la app.
- * Si no existe (o el valor guardado estaba corrupto), lo genera una vez y lo persiste.
- * Deduplica llamadas concurrentes para garantizar un único identificador estable.
+ * Devuelve el `device_token` previamente emitido por el servidor para `email`,
+ * o `undefined` si no existe uno válido para esa cuenta. Nunca genera tokens.
  */
-export const getOrCreateDeviceId = async (): Promise<string> => {
-  if (cachedDeviceId && isValidUuid(cachedDeviceId)) {
-    return cachedDeviceId;
+export const getDeviceTokenForUser = async (email: string): Promise<string | undefined> => {
+  const accountKey = normalizeAccountKey(email);
+  if (!accountKey) return undefined;
+
+  try {
+    await tokenWriteQueue;
+  } catch {
+    // Continuar con lectura limpia
   }
 
-  if (inFlightDeviceIdPromise) {
-    return inFlightDeviceIdPromise;
-  }
+  const map = await readDeviceTokensMap();
+  const token = map[accountKey];
+  return isValidDeviceToken(token) ? token.trim() : undefined;
+};
 
-  inFlightDeviceIdPromise = (async () => {
-    const existing = await readStoredDeviceId();
-    if (existing && isValidUuid(existing)) {
-      cachedDeviceId = existing;
-      return existing;
-    }
+/**
+ * Guarda (o reemplaza) el `device_token` emitido por el servidor para `email`
+ * sin alterar los tokens guardados de otras cuentas en esta misma instalación.
+ */
+export const saveDeviceTokenForUser = async (
+  email: string,
+  token: unknown
+): Promise<void> => {
+  const accountKey = normalizeAccountKey(email);
+  if (!accountKey || !isValidDeviceToken(token)) return;
+  const cleanToken = token.trim();
 
-    const fresh = generateUuidV4();
-    cachedDeviceId = fresh;
-    await persistDeviceId(fresh);
-    return fresh;
-  })().finally(() => {
-    inFlightDeviceIdPromise = null;
+  const op = tokenWriteQueue.then(async () => {
+    const map = await readDeviceTokensMap();
+    map[accountKey] = cleanToken;
+    await writeDeviceTokensMap(map);
   });
 
-  return inFlightDeviceIdPromise;
+  tokenWriteQueue = op.catch(() => {});
+  await tokenWriteQueue;
+};
+
+/**
+ * Limpieza silenciosa de la clave obsoleta `vigadn_device_id` de API v18 (si existiera).
+ */
+export const cleanupLegacyDeviceId = async (): Promise<void> => {
+  try {
+    if (isWebPlatform()) {
+      const legacyForage = await localforage.getItem<string>(LEGACY_DEVICE_ID_STORAGE_KEY);
+      if (legacyForage !== null && legacyForage !== undefined) {
+        await localforage.removeItem(LEGACY_DEVICE_ID_STORAGE_KEY);
+      }
+      if (typeof window !== "undefined" && window.localStorage) {
+        if (window.localStorage.getItem(LEGACY_DEVICE_ID_STORAGE_KEY) !== null) {
+          window.localStorage.removeItem(LEGACY_DEVICE_ID_STORAGE_KEY);
+        }
+      }
+    } else {
+      const legacyAsync = await AsyncStorage.getItem(LEGACY_DEVICE_ID_STORAGE_KEY);
+      if (legacyAsync !== null && legacyAsync !== undefined) {
+        await AsyncStorage.removeItem(LEGACY_DEVICE_ID_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Limpieza best-effort; nunca interrumpir el arranque
+  }
 };
 
 /**
@@ -166,7 +198,7 @@ export const getOrCreateDeviceId = async (): Promise<string> => {
  */
 export const getAppVersion = (): string => {
   const cleaned = truncateToChars(String(APP_VERSION || "").trim(), MAX_APP_VERSION_CHARS);
-  return cleaned || "1.3.15";
+  return cleaned || "1.3.16";
 };
 
 const formatCleanVersion = (raw: string): string => {
@@ -405,21 +437,22 @@ export const getDeviceName = async (): Promise<string | undefined> => {
 };
 
 /**
- * Construye los campos opcionales de dispositivo permitidos por `POST /api/login?api=true` (API v18).
- * Nunca lanza excepciones ni incluye valores null/vacíos/no-string (evita 400 y 422).
+ * Construye los campos opcionales de dispositivo permitidos por `POST /api/login?api=true` (API v19).
+ * - Incluye `device_token` únicamente si existe uno guardado para `email`; si no, lo omite.
+ * - Nunca envía `device_id`, ni valores null/vacíos/no-string (evita 400 y 422).
  */
-export const getLoginDevicePayload = async (): Promise<LoginDevicePayload> => {
+export const getLoginDevicePayload = async (email?: string): Promise<LoginDevicePayload> => {
   const payload: LoginDevicePayload = {};
 
   try {
-    const [deviceIdRes, deviceNameRes, osRes] = await Promise.allSettled([
-      getOrCreateDeviceId(),
+    const [deviceTokenRes, deviceNameRes, osRes] = await Promise.allSettled([
+      email ? getDeviceTokenForUser(email) : Promise.resolve(undefined),
       getDeviceName(),
       getOsInfo(),
     ]);
 
-    if (deviceIdRes.status === "fulfilled" && isValidUuid(deviceIdRes.value)) {
-      payload.device_id = deviceIdRes.value;
+    if (deviceTokenRes.status === "fulfilled" && isValidDeviceToken(deviceTokenRes.value)) {
+      payload.device_token = deviceTokenRes.value;
     }
 
     if (deviceNameRes.status === "fulfilled" && typeof deviceNameRes.value === "string") {
@@ -452,28 +485,20 @@ export const getLoginDevicePayload = async (): Promise<LoginDevicePayload> => {
 };
 
 /**
- * Resuelve los metadatos obligatorios para `POST /api/app-reports` (API v18).
+ * Resuelve los metadatos obligatorios para `POST /api/app-reports` (API v19).
  * Garantiza `app_version` (<= 32 chars) y `os` (<= 50 chars) siempre no vacíos.
+ * Jamás incluye `device_token` ni ningún identificador secreto.
  */
 export const getAppReportDeviceMetadata = async (): Promise<AppReportDeviceMetadata> => {
-  const [osRes, deviceIdRes] = await Promise.allSettled([
-    getOsInfo(),
-    getOrCreateDeviceId(),
-  ]);
+  const [osRes] = await Promise.allSettled([getOsInfo()]);
 
   const os =
     osRes.status === "fulfilled" && osRes.value.trim()
       ? truncateToChars(osRes.value.trim(), MAX_OS_CHARS)
       : "Unknown OS";
 
-  const deviceId =
-    deviceIdRes.status === "fulfilled" && isValidUuid(deviceIdRes.value)
-      ? deviceIdRes.value
-      : "";
-
   return {
     app_version: getAppVersion(),
     os,
-    device_id: deviceId,
   };
 };

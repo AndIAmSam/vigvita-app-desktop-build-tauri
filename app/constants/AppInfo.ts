@@ -3,10 +3,10 @@
  *
  * En cada nuevo release, actualiza únicamente este archivo:
  * - `APP_VERSION` se refleja automáticamente en Configuración, `POST /api/login?api=true`
- *   y `POST /api/app-reports` (API Desktop v18).
+ *   y `POST /api/app-reports` (API Desktop v19).
  * - `APP_RELEASE_NOTES` alimenta el modal de "Notas de versión" en Configuración.
  */
-export const APP_VERSION = "1.3.15";
+export const APP_VERSION = "1.3.16";
 
 export const APP_RELEASE_NOTES_URL = "https://panel.vigvita.com.mx/vigadn/release-notes";
 

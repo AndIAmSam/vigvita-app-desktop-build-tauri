@@ -6,7 +6,6 @@ import {
   truncateToUtf8Bytes,
   truncateTailToUtf8Bytes,
   truncateToChars,
-  generateUuidV4,
   isValidUuid,
   parseIntSafe,
   parseFloatSafe,
@@ -112,21 +111,12 @@ describe('UTF-8 & Schema Coercion Utilities (API Desktop v16)', () => {
     });
   });
 
-  describe('truncateToChars y generateUuidV4 (API v18)', () => {
+  describe('truncateToChars (API v18/v19)', () => {
     it('truncateToChars respeta caracteres Unicode completos sin romper emojis', () => {
       expect(truncateToChars('Windows 11', 50)).toBe('Windows 11');
       expect(truncateToChars('a'.repeat(120), 100)).toHaveLength(100);
       expect(truncateToChars('Hola 🚀🎉', 6)).toBe('Hola 🚀');
       expect(truncateToChars('abc', 0)).toBe('');
-    });
-
-    it('generateUuidV4 genera UUIDs v4 RFC 4122 válidos y únicos', () => {
-      const u1 = generateUuidV4();
-      const u2 = generateUuidV4();
-      expect(isValidUuid(u1)).toBe(true);
-      expect(isValidUuid(u2)).toBe(true);
-      expect(u1).not.toBe(u2);
-      expect(u1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     });
   });
 

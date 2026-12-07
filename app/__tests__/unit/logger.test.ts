@@ -123,17 +123,36 @@ describe('Logger Service', () => {
     }
   });
 
-  it('sanitizeDiagnosticText redacta tokens Bearer opacos, JWT, password y token en JSON', () => {
+  it('sanitizeDiagnosticText redacta tokens Bearer opacos, JWT, password, token y device_token en JSON', () => {
     const { sanitizeDiagnosticText } = jest.requireActual('../../utils/logger');
+    const devTok = 'a'.repeat(64);
     const raw =
-      'Authorization: Bearer opaque-session-token-99999 {"token":"secret-tok-123","password":"MyPassword!"}';
+      `Authorization: Bearer opaque-session-token-99999 {"token":"secret-tok-123","password":"MyPassword!","device_token":"${devTok}"}`;
     const clean = sanitizeDiagnosticText(raw);
     expect(clean).not.toContain('opaque-session-token-99999');
     expect(clean).not.toContain('secret-tok-123');
     expect(clean).not.toContain('MyPassword!');
+    expect(clean).not.toContain(devTok);
     expect(clean).toContain('Bearer [REDACTED]');
     expect(clean).toContain('"token":"[REDACTED]"');
     expect(clean).toContain('"password":"[REDACTED]"');
+    expect(clean).toContain('"device_token":"[REDACTED]"');
+  });
+
+  it('Redacta secretos tanto cuando details es string JSON como cuando viene JSON serializado anidado', async () => {
+    const devTok = 'c'.repeat(64);
+    Logger.warn('String JSON crudo', `{"password":"P1","token":"T1","device_token":"${devTok}"}`);
+    Logger.error('Objeto con body serializado', {
+      rawBody: JSON.stringify({ password: 'P2', token: 'T2', device_token: devTok }),
+    });
+
+    const formatted = await Logger.getLogsFormatted();
+    expect(formatted).not.toContain('P1');
+    expect(formatted).not.toContain('P2');
+    expect(formatted).not.toContain('T1');
+    expect(formatted).not.toContain('T2');
+    expect(formatted).not.toContain(devTok);
+    expect(formatted).toContain('[REDACTED]');
   });
 
   it('Preserva eventos registrados durante el arranque antes de finalizar init()', async () => {

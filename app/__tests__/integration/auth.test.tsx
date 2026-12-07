@@ -8,9 +8,8 @@ import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { FinancialProvider, useFinancialData } from '../../context/FinancialContext';
 import { FIXTURES } from '../setup/testSetup';
-import { isValidUuid } from '../../utils/utf8';
 import { APP_VERSION } from '../../constants/AppInfo';
-import { DEVICE_ID_STORAGE_KEY, _resetDeviceInfoCacheForTests } from '../../utils/deviceInfo';
+import { DEVICE_TOKENS_STORAGE_KEY, _resetDeviceInfoCacheForTests } from '../../utils/deviceInfo';
 
 let ctx: any;
 const Extractor = () => { ctx = useFinancialData(); return null; };
@@ -635,20 +634,28 @@ describe('Auth — Login, Logout, Session Management', () => {
     expect(mockStorage.removeItem).toHaveBeenCalledWith('advisor_session');
   });
 
-  // --- API DESKTOP V18: TELEMETRÍA EN LOGIN Y POST /api/app-reports ---
-  describe('API v18 — Telemetría de dispositivo en login y POST /api/app-reports', () => {
-    it('envía device_id (UUID v4), os y app_version en POST /api/login?api=true y conserva el mismo device_id tras logout', async () => {
+  // --- API DESKTOP V19: DEVICE_TOKEN POR CUENTA EN LOGIN Y POST /api/app-reports ---
+  describe('API v19 — device_token por cuenta en login y POST /api/app-reports', () => {
+    const TOK_A1 = 'a'.repeat(64);
+    const TOK_A2 = '0123456789abcdef'.repeat(4);
+    const TOK_B1 = 'b'.repeat(64);
+
+    it('omite device_token en 1er login, nunca envía device_id, guarda el token emitido, lo reenvía tras logout y maneja rotación', async () => {
       const loginBodies: any[] = [];
+      let loginCall = 0;
+
       global.fetch = jest.fn((url: string, opts?: any) => {
         if (url.includes('/api/login')) {
+          loginCall++;
           loginBodies.push(JSON.parse(opts.body));
           return Promise.resolve({
             ok: true,
             status: 200,
             json: () => Promise.resolve({
-              token: 'v18-token',
-              name: 'Asesor V18',
+              token: `session-tok-${loginCall}`,
+              name: 'Asesor V19',
               redirect: '/advisor/home',
+              device_token: loginCall === 1 ? TOK_A1 : TOK_A2,
             }),
           });
         }
@@ -659,6 +666,7 @@ describe('Auth — Login, Logout, Session Management', () => {
         });
       }) as jest.Mock;
 
+      // 1er login: no existe device_token previo -> debe omitirse; jamás enviar device_id
       await act(async () => {
         await ctx.login('asesor@vigvita.com', 'secret');
       });
@@ -666,28 +674,155 @@ describe('Auth — Login, Logout, Session Management', () => {
 
       expect(loginBodies).toHaveLength(1);
       const firstBody = loginBodies[0];
-      expect(Object.keys(firstBody).every((k) => ['email', 'password', 'device_id', 'device_name', 'os', 'app_version'].includes(k))).toBe(true);
-      expect(isValidUuid(firstBody.device_id)).toBe(true);
+      expect(
+        Object.keys(firstBody).every((k) =>
+          ['email', 'password', 'device_token', 'device_name', 'os', 'app_version'].includes(k)
+        )
+      ).toBe(true);
+      expect(firstBody.device_id).toBeUndefined();
+      expect(firstBody.device_token).toBeUndefined();
       expect(typeof firstBody.os).toBe('string');
       expect(firstBody.os.length).toBeGreaterThan(0);
       expect(firstBody.os.length).toBeLessThanOrEqual(50);
       expect(firstBody.app_version).toBe(APP_VERSION);
 
-      // Logout NO debe borrar device_id
+      // El secreto device_token NO debe exponerse en ctx.advisor, advisor_session ni Logger
+      expect((ctx.advisor as any).device_token).toBeUndefined();
+      const mockStorage = require('@react-native-async-storage/async-storage');
+      const sessionCalls = mockStorage.setItem.mock.calls.filter((c: any) => c[0] === 'advisor_session');
+      expect(sessionCalls[sessionCalls.length - 1][1]).not.toContain(TOK_A1);
+      const { Logger } = require('../../utils/logger');
+      expect(JSON.stringify(Logger.info.mock.calls)).not.toContain(TOK_A1);
+
+      // Logout NO debe borrar vigadn_device_tokens
       await act(async () => {
         await ctx.logout();
       });
-      const mockStorage = require('@react-native-async-storage/async-storage');
-      expect(mockStorage.removeItem).not.toHaveBeenCalledWith(DEVICE_ID_STORAGE_KEY);
+      expect(mockStorage.removeItem).not.toHaveBeenCalledWith(DEVICE_TOKENS_STORAGE_KEY);
 
-      // Segundo login debe enviar EXACTAMENTE el mismo device_id
+      // 2do login del mismo usuario: debe enviar TOK_A1 y recibir rotación a TOK_A2
       await act(async () => {
-        await ctx.login('otro@vigvita.com', 'secret2');
+        await ctx.login('asesor@vigvita.com', 'secret');
       });
       await act(async () => { jest.runAllTimers(); });
 
       expect(loginBodies).toHaveLength(2);
-      expect(loginBodies[1].device_id).toBe(firstBody.device_id);
+      expect(loginBodies[1].device_id).toBeUndefined();
+      expect(loginBodies[1].device_token).toBe(TOK_A1);
+
+      // 3er login tras logout: debe enviar el token rotado TOK_A2
+      await act(async () => {
+        await ctx.logout();
+        await ctx.login('asesor@vigvita.com', 'secret');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      expect(loginBodies).toHaveLength(3);
+      expect(loginBodies[2].device_token).toBe(TOK_A2);
+    });
+
+    it('aísla device_token por cuenta cuando dos usuarios comparten equipo y no lo borra ante login fallido', async () => {
+      const loginBodies: any[] = [];
+      let failNextLogin = false;
+
+      global.fetch = jest.fn((url: string, opts?: any) => {
+        if (url.includes('/api/login')) {
+          const parsed = JSON.parse(opts.body);
+          loginBodies.push(parsed);
+          if (failNextLogin) {
+            return Promise.resolve({
+              ok: false,
+              status: 401,
+              json: () => Promise.resolve({ error: 'invalid_credentials' }),
+            });
+          }
+          const issued = parsed.email === 'a@vigvita.com' ? TOK_A1 : TOK_B1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: `tok-${parsed.email}`,
+              name: parsed.email,
+              redirect: '/advisor/home',
+              device_token: issued,
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [], status: 'success' }),
+        });
+      }) as jest.Mock;
+
+      // Usuario A inicia sesión (1ra vez -> sin device_token) y recibe TOK_A1
+      await act(async () => { await ctx.login('a@vigvita.com', 'pass'); });
+      await act(async () => { jest.runAllTimers(); });
+      expect(loginBodies[0].device_token).toBeUndefined();
+
+      // Usuario A cierra sesión y entra Usuario B -> NO debe enviar TOK_A1, recibe TOK_B1
+      await act(async () => { await ctx.logout(); });
+      await act(async () => { await ctx.login('b@vigvita.com', 'pass'); });
+      await act(async () => { jest.runAllTimers(); });
+      expect(loginBodies[1].device_token).toBeUndefined();
+
+      // Usuario B cierra sesión; Usuario A intenta con contraseña mal (401) -> envía TOK_A1 y no lo borra
+      await act(async () => { await ctx.logout(); });
+      failNextLogin = true;
+      await act(async () => { await ctx.login('a@vigvita.com', 'wrong'); });
+      expect(loginBodies[2].device_token).toBe(TOK_A1);
+
+      // Usuario A vuelve a intentar con contraseña correcta -> conserva TOK_A1 intacto (no sobrescrito por B ni borrado por 401)
+      failNextLogin = false;
+      await act(async () => { await ctx.login('a@vigvita.com', 'pass'); });
+      await act(async () => { jest.runAllTimers(); });
+      expect(loginBodies[3].device_token).toBe(TOK_A1);
+    });
+
+    it('nunca incluye device_token ni device_id en el payload enviado a POST /api/app-reports', async () => {
+      let sentReportRawBody = '';
+      global.fetch = jest.fn((url: string, opts?: any) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'adv-sec-token',
+              name: 'Asesor Seguro',
+              redirect: '/advisor/home',
+              device_token: TOK_A1,
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          sentReportRawBody = String(opts.body);
+          return Promise.resolve({
+            ok: true,
+            status: 201,
+            headers: new Map([['content-type', 'application/json']]),
+            text: () => Promise.resolve(JSON.stringify({ status: 'success' })),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => { await ctx.login('seguro@vigvita.com', 'pass'); });
+      await act(async () => { jest.runAllTimers(); });
+
+      let reportRes: any;
+      await act(async () => {
+        reportRes = await ctx.sendAppReport('Reporte sin secretos');
+      });
+
+      expect(reportRes.ok).toBe(true);
+      expect(sentReportRawBody).not.toContain(TOK_A1);
+      expect(sentReportRawBody).not.toContain('device_token');
+      expect(sentReportRawBody).not.toContain('Device ID');
+      expect(sentReportRawBody).not.toContain('device_id');
     });
 
     it('permite enviar reportes a POST /api/app-reports para Advisor_Trainee y Training (sin habilitar perfiles/equipo)', async () => {

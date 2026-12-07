@@ -1,12 +1,12 @@
 /**
  * Servicio de construcción y envío de reportes técnicos para `POST /api/app-reports`
- * (VigADN Desktop API v18).
+ * (VigADN Desktop API v19).
  *
- * Garantías de cumplimiento estricto v18:
+ * Garantías de cumplimiento estricto v19:
  * - Allowlist exacto de propiedades JSON (`app_version`, `os`, `log` y opcionalmente `comment`).
  *   Jamás envía campos desconocidos (evita `400 Bad Request`).
  * - `app_version` obligatorio <= 32 chars, `os` obligatorio <= 50 chars, `comment` opcional <= 2000 chars.
- * - `log` obligatorio, sanitizado (sin tokens/contraseñas), no vacío tras `trim()` y <= 5 MiB
+ * - `log` obligatorio, sanitizado (sin tokens/contraseñas/`device_token`), no vacío tras `trim()` y <= 5 MiB
  *   (`5,242,880` bytes UTF-8), conservando siempre la parte MÁS RECIENTE (cola/tail).
  * - El cuerpo JSON serializado completo (incluyendo escapes `\n`, `\"`, `\\`, `\uXXXX`) se valida
  *   para mantenerse estrictamente <= 10 MiB (`10,485,760` bytes) evitando `413`.
@@ -37,7 +37,6 @@ import {
 import { sanitizeDiagnosticText } from "./logger";
 
 export interface AppReportDiagnosticContext {
-  deviceId?: string;
   isOnline?: boolean;
   syncStatus?: string;
   pendingClientsCount?: number;
@@ -105,7 +104,11 @@ const safeSanitize = (text: string): string => {
   return text
     .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, "Bearer [REDACTED]")
     .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
-    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"');
+    .replace(/\\"password\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"password\\":\\"[REDACTED]\\"')
+    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+    .replace(/\\"token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"token\\":\\"[REDACTED]\\"')
+    .replace(/"device_token"\s*:\s*"[^"]*"/gi, '"device_token":"[REDACTED]"')
+    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"');
 };
 
 const buildDiagnosticHeader = (
@@ -120,7 +123,6 @@ const buildDiagnosticHeader = (
     `App Version: ${appVersion}`,
     `OS: ${os}`,
     `Platform: ${platformName}`,
-    `Device ID: ${ctx?.deviceId || "unavailable"}`,
   ];
 
   if (ctx) {
@@ -261,7 +263,7 @@ export const buildAppReportPayload = (params: BuildAppReportParams): BuiltAppRep
 
 /**
  * Envía el body JSON ya construido a `POST /api/app-reports` y mapea todas las respuestas
- * documentadas en VigADN Desktop API v18.
+ * documentadas en VigADN Desktop API v19.
  */
 export const sendAppReportRequest = async (
   token: string,

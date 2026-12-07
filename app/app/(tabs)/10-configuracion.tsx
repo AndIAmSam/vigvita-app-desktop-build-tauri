@@ -32,7 +32,7 @@ export default function ConfiguracionScreen() {
     const [modalNotasVisible, setModalNotasVisible] = useState(false);
     const [modalLogoutVisible, setModalLogoutVisible] = useState(false);
 
-    // --- ESTADOS ENVÍO DE REPORTE (API Desktop v18: POST /api/app-reports) ---
+    // --- ESTADOS ENVÍO DE REPORTE (API Desktop v19: POST /api/app-reports) ---
     const [modalReportVisible, setModalReportVisible] = useState(false);
     const [reportComment, setReportComment] = useState("");
     const [reportError, setReportError] = useState<string | null>(null);
@@ -304,7 +304,7 @@ export default function ConfiguracionScreen() {
                     </View>
                 </Modal>
 
-                {/* --- MODAL ENVIAR REPORTE DE SOPORTE (API Desktop v18) --- */}
+                {/* --- MODAL ENVIAR REPORTE DE SOPORTE (API Desktop v19) --- */}
                 <Modal
                     visible={modalReportVisible}
                     animationType="fade"
@@ -339,7 +339,7 @@ export default function ConfiguracionScreen() {
                             <View style={styles.reportInfoBox}>
                                 <FontAwesome name="info-circle" size={16} color={COLORS.azul1} style={{ marginRight: 10, marginTop: 2 }} />
                                 <Text style={styles.reportInfoText}>
-                                    Se adjuntarán automáticamente la versión (v{APP_VERSION}), sistema operativo y los registros técnicos recientes. No se incluyen contraseñas ni tokens de sesión.
+                                    Se adjuntarán automáticamente la versión (v{APP_VERSION}), sistema operativo y los registros técnicos recientes. No se incluyen contraseñas ni tokens de seguridad.
                                 </Text>
                             </View>
 

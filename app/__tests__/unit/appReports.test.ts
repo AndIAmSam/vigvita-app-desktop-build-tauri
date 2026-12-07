@@ -1,5 +1,5 @@
 /**
- * Unit Test: App Reports Service (VigADN Desktop API v18 — POST /api/app-reports)
+ * Unit Test: App Reports Service (VigADN Desktop API v19 — POST /api/app-reports)
  */
 import {
   buildAppReportPayload,
@@ -12,7 +12,7 @@ import {
   APP_REPORT_MAX_OS_CHARS,
 } from '../../utils/apiClient';
 
-describe('App Reports Service (API Desktop v18)', () => {
+describe('App Reports Service (API Desktop v19)', () => {
   const originalFetch = global.fetch;
 
   afterEach(() => {
@@ -23,12 +23,11 @@ describe('App Reports Service (API Desktop v18)', () => {
   describe('buildAppReportPayload', () => {
     it('incluye únicamente los campos documentados en el allowlist y omite comment si está vacío', () => {
       const built = buildAppReportPayload({
-        appVersion: '1.3.14',
+        appVersion: '1.3.16',
         os: 'macOS 15.1',
         comment: '   ',
         rawLogs: '[INFO] App iniciada',
         diagnosticContext: {
-          deviceId: '123e4567-e89b-42d3-a456-426614174000',
           isOnline: true,
           syncStatus: 'synced',
           pendingClientsCount: 0,
@@ -40,10 +39,12 @@ describe('App Reports Service (API Desktop v18)', () => {
 
       const parsed = JSON.parse(built.bodyString);
       expect(Object.keys(parsed).sort()).toEqual(['app_version', 'log', 'os']);
-      expect(parsed.app_version).toBe('1.3.14');
+      expect(parsed.app_version).toBe('1.3.16');
       expect(parsed.os).toBe('macOS 15.1');
       expect(parsed.log).toContain('App iniciada');
       expect(parsed.log).toContain('=== VigADN Diagnostic Report ===');
+      expect(parsed.log).not.toContain('Device ID');
+      expect(parsed.log).not.toContain('device_token');
       expect(built.wasTruncated).toBe(false);
     });
 
@@ -71,17 +72,20 @@ describe('App Reports Service (API Desktop v18)', () => {
       expect(built.payload.log).toContain('(Sin eventos registrados aún)');
     });
 
-    it('redacta tokens Bearer, password y token del log antes de construir el reporte', () => {
+    it('redacta tokens Bearer, password, token y device_token del log antes de construir el reporte', () => {
+      const secretDevTok = 'f'.repeat(64);
       const built = buildAppReportPayload({
-        appVersion: '1.3.14',
+        appVersion: '1.3.16',
         os: 'Windows 11',
-        rawLogs: 'Req Authorization: Bearer super-secret-opaque-token {"password":"abc","token":"xyz"}',
+        rawLogs: `Req Authorization: Bearer super-secret-opaque-token {"password":"abc","token":"xyz","device_token":"${secretDevTok}"}`,
       });
 
       expect(built.payload.log).not.toContain('super-secret-opaque-token');
       expect(built.payload.log).not.toContain('"password":"abc"');
       expect(built.payload.log).not.toContain('"token":"xyz"');
+      expect(built.payload.log).not.toContain(secretDevTok);
       expect(built.payload.log).toContain('Bearer [REDACTED]');
+      expect(built.payload.log).toContain('"device_token":"[REDACTED]"');
     });
 
     it('recorta por cola conservando los eventos MÁS RECIENTES cuando excede maxLogBytes (UTF-8)', () => {

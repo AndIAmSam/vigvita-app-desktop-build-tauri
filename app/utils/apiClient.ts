@@ -1,5 +1,5 @@
 /**
- * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v18.
+ * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v19.
  *
  * Responsabilidades:
  * - Centralizar la URL base (todos los `/api/*` responden solo en https://panel.vigvita.com.mx).
@@ -18,7 +18,7 @@ export const MAX_REQUEST_BODY_BYTES = 5 * 1024 * 1024; // 5 MB (global_specs.con
 export const SAFE_BATCH_BODY_BYTES = 4 * 1024 * 1024; // Margen de seguridad antes de chunkear
 export const DEFAULT_CLIENT_TIMEOUT_MS = 20000; // > server write timeout (10s)
 
-// Constantes de contrato para POST /api/app-reports y /api/login (API Desktop v18)
+// Constantes de contrato para POST /api/app-reports y /api/login (API Desktop v19)
 export const LOGIN_MAX_DEVICE_NAME_CHARS = 100;
 export const APP_REPORT_MAX_APP_VERSION_CHARS = 32;
 export const APP_REPORT_MAX_OS_CHARS = 50;
@@ -269,7 +269,7 @@ const translateFieldError = (fieldPath: string, slug: string): string => {
     return "El estatus de acompañamiento del prospecto no es válido.";
   }
 
-  // Campos de validación de POST /api/app-reports (API Desktop v18)
+  // Campos de validación de POST /api/app-reports (API Desktop v19)
   if (fieldPath === "app_version") {
     if (normalizedSlug === "required") {
       return "La versión de la aplicación es obligatoria.";

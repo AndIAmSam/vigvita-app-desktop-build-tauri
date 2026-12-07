@@ -53,7 +53,11 @@ jest.mock('./utils/logger', () => ({
       : String(text)
           .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, 'Bearer [REDACTED]')
           .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
-          .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"'),
+          .replace(/\\"password\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"password\\":\\"[REDACTED]\\"')
+          .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+          .replace(/\\"token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"token\\":\\"[REDACTED]\\"')
+          .replace(/"device_token"\s*:\s*"[^"]*"/gi, '"device_token":"[REDACTED]"')
+          .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"'),
   Logger: {
     info: jest.fn(),
     warn: jest.fn(),

@@ -15,15 +15,19 @@ const STORAGE_KEY = 'vigadn_app_logs';
 const MAX_LOGS = 1000; // Mantenemos los últimos 1000 eventos para no llenar la memoria
 
 /**
- * Redacta credenciales sensibles (tokens Bearer JWT u opacos, contraseñas y campos token)
- * de cualquier texto de diagnóstico antes de almacenarlo o enviarlo al servidor.
+ * Redacta credenciales sensibles (tokens Bearer JWT u opacos, contraseñas, campos token
+ * y device_token de API v19) de cualquier texto de diagnóstico antes de almacenarlo o enviarlo.
  */
 export const sanitizeDiagnosticText = (text: string): string => {
   if (!text) return "";
   return text
     .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, 'Bearer [REDACTED]')
     .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
-    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"');
+    .replace(/\\"password\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"password\\":\\"[REDACTED]\\"')
+    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+    .replace(/\\"token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"token\\":\\"[REDACTED]\\"')
+    .replace(/"device_token"\s*:\s*"[^"]*"/gi, '"device_token":"[REDACTED]"')
+    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"');
 };
 
 class LoggerService {
@@ -122,8 +126,11 @@ class LoggerService {
           stack: details.stack ? sanitizeDiagnosticText(details.stack) : undefined,
         };
       }
+      if (typeof details === 'string') {
+        return sanitizeDiagnosticText(details);
+      }
       // Sanitizar contraseñas, tokens y otros objetos grandes en forma de cadena json
-      const str = typeof details === 'string' ? JSON.stringify(details) : JSON.stringify(details);
+      const str = JSON.stringify(details);
       const sanitized = sanitizeDiagnosticText(str);
       return JSON.parse(sanitized);
     } catch {

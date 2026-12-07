@@ -28,7 +28,8 @@ import {
   MAX_REQUEST_BODY_BYTES,
 } from "../utils/apiClient";
 import {
-  getOrCreateDeviceId,
+  saveDeviceTokenForUser,
+  cleanupLegacyDeviceId,
   getLoginDevicePayload,
   getAppReportDeviceMetadata,
 } from "../utils/deviceInfo";
@@ -80,7 +81,7 @@ export interface Advisor {
 }
 
 // Prefijos de redirección correspondientes a roles exclusivos de panel web
-// que NO están entre los 5 roles habilitados en POST /api/app-reports (API Desktop v18).
+// que NO están entre los 5 roles habilitados en POST /api/app-reports (API Desktop v19).
 const DISALLOWED_APP_REPORT_REDIRECT_PREFIXES = [
   "/sysadmin",
   "/hr",
@@ -96,7 +97,7 @@ const isRedirectAllowedForAppReports = (
   isTrainingUser: boolean,
   isLeaderUser: boolean
 ): boolean => {
-  // SuperAdmin, TeamLeader, Advisor_Trainee y Training siempre están autorizados en v18
+  // SuperAdmin, TeamLeader, Advisor_Trainee y Training siempre están autorizados en v19
   if (isTrainingUser || isLeaderUser) return true;
   if (!redirectPath) return true;
   return !DISALLOWED_APP_REPORT_REDIRECT_PREFIXES.some(
@@ -284,7 +285,7 @@ interface FinancialData {
   bypassLoginForDev: (role?: 'lider' | 'admin' | 'asesor' | 'training') => Promise<void>;
   accessExpiresAt: string | null;
 
-  // Reportes diagnósticos al administrador (API Desktop v18: POST /api/app-reports)
+  // Reportes diagnósticos al administrador (API Desktop v19: POST /api/app-reports)
   canSendReports: boolean;
   isSendingReport: boolean;
   sendAppReport: (comment?: string) => Promise<AppReportResult>;
@@ -2433,8 +2434,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     const init = async () => {
       try {
-        // 0. API Desktop v18: generar/persistir UUID de instalación una sola vez al primer arranque
-        await getOrCreateDeviceId().catch(() => {});
+        // 0. API Desktop v19: limpiar clave obsoleta vigadn_device_id de v18 (si existiera)
+        await cleanupLegacyDeviceId().catch(() => {});
 
         // 1. Cargar Sesión
         const storedSession = await storage.getItem<string>("advisor_session");
@@ -2608,20 +2609,21 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     });
   }, [equipoLider]);
 
-  // LOGIN (INTEGRADO CON BACKEND — API Desktop v18)
+  // LOGIN (INTEGRADO CON BACKEND — API Desktop v19)
   const login = async (
     email: string,
     pass: string,
   ): Promise<{ success: boolean; error?: string }> => {
     try {
-      // API Desktop v18: ?api=true inyecta training/is_leader y habilita el registro de
-      // los 4 campos de dispositivo (device_id, device_name, os, app_version).
-      const devicePayload = await getLoginDevicePayload();
+      // API Desktop v19: ?api=true inyecta training/is_leader/device_token y habilita
+      // los campos de dispositivo (device_token por cuenta, device_name, os, app_version).
+      // Si la app no tiene un device_token guardado para este usuario, se omite.
+      const devicePayload = await getLoginDevicePayload(email);
       const loginBody: Record<string, string> = {
         email,
         password: pass,
       };
-      if (devicePayload.device_id) loginBody.device_id = devicePayload.device_id;
+      if (devicePayload.device_token) loginBody.device_token = devicePayload.device_token;
       if (devicePayload.device_name) loginBody.device_name = devicePayload.device_name;
       if (devicePayload.os) loginBody.os = devicePayload.os;
       if (devicePayload.app_version) loginBody.app_version = devicePayload.app_version;
@@ -2637,9 +2639,15 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       if (response.ok) {
         const data = await response.json();
 
+        // API Desktop v19: guardar device_token emitido por el servidor por cuenta
+        // en el mismo almacenamiento que el token de sesión (sin exponerlo en estado, UI ni logs).
+        if (typeof data.device_token === "string") {
+          await saveDeviceTokenForUser(email, data.device_token);
+        }
+
         Logger.info(`Login exitoso`, { email });
 
-        // API Desktop v18:
+        // API Desktop v19:
         // - SuperAdmin: redirect `/admin/dashboard` (is_leader: true)
         // - TeamLeader: redirect `/teamleader/home` (is_leader: true)
         // - Advisor_Trainee: redirect `/trainee/calendar` (training: true)
@@ -3846,7 +3854,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
-  // API Desktop v18: Envío de reporte técnico a POST /api/app-reports.
+  // API Desktop v19: Envío de reporte técnico a POST /api/app-reports.
   // Disponible para los 5 roles (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training).
   const sendAppReport = async (comment?: string): Promise<AppReportResult> => {
     const activeAdvisor = advisorRef.current || advisor;
@@ -3911,7 +3919,6 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         comment,
         rawLogs,
         diagnosticContext: {
-          deviceId: deviceMeta.device_id,
           isOnline,
           syncStatus,
           pendingClientsCount,
@@ -3923,7 +3930,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
       const result = await sendAppReportRequest(activeAdvisor.token, built.bodyString);
 
-      // En API v18, 404 en /api/app-reports significa token inválido O rol no autorizado.
+      // En API v19, 404 en /api/app-reports significa token inválido O rol no autorizado.
       // Desambiguamos directamente contra GET /api/me/access-status para distinguir:
       // - 404/401/403 -> sesión definitivamente expirada/revocada (cerrar sesión)
       // - 200 -> sesión definitivamente válida, por lo tanto el rol no tiene permiso (ocultar acción sin logout)

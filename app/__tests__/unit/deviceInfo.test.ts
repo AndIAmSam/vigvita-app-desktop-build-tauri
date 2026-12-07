@@ -1,16 +1,21 @@
 /**
- * Unit Test: Device Info & Persistent Device ID (VigADN Desktop API v18)
+ * Unit Test: Device Info & Per-Account Device Token (VigADN Desktop API v19)
  */
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import localforage from 'localforage';
 import Constants from 'expo-constants';
 import {
-  DEVICE_ID_STORAGE_KEY,
+  DEVICE_TOKENS_STORAGE_KEY,
+  LEGACY_DEVICE_ID_STORAGE_KEY,
   MAX_APP_VERSION_CHARS,
   MAX_DEVICE_NAME_CHARS,
   MAX_OS_CHARS,
-  getOrCreateDeviceId,
+  isValidDeviceToken,
+  normalizeAccountKey,
+  getDeviceTokenForUser,
+  saveDeviceTokenForUser,
+  cleanupLegacyDeviceId,
   getAppVersion,
   getOsInfo,
   getDeviceName,
@@ -19,9 +24,12 @@ import {
   _resetDeviceInfoCacheForTests,
 } from '../../utils/deviceInfo';
 import { APP_VERSION } from '../../constants/AppInfo';
-import { isValidUuid } from '../../utils/utf8';
 
-describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
+const TOKEN_A1 = 'a'.repeat(64);
+const TOKEN_A2 = '0123456789abcdef'.repeat(4);
+const TOKEN_B1 = 'b'.repeat(64);
+
+describe('Device Info & Per-Account Device Token (API Desktop v19)', () => {
   const origDescriptors = {
     OS: Object.getOwnPropertyDescriptor(Platform, 'OS'),
     Version: Object.getOwnPropertyDescriptor(Platform, 'Version'),
@@ -75,63 +83,85 @@ describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
     }
   });
 
-  describe('getOrCreateDeviceId', () => {
-    it('genera un UUID v4 válido la primera vez, lo persiste y reutiliza siempre el mismo', async () => {
-      setPlatformProp('OS', 'ios');
-      const first = await getOrCreateDeviceId();
-      expect(isValidUuid(first)).toBe(true);
-      expect(AsyncStorage.setItem).toHaveBeenCalledWith(DEVICE_ID_STORAGE_KEY, first);
+  describe('isValidDeviceToken y normalizeAccountKey', () => {
+    it('acepta únicamente cadenas de exactamente 64 caracteres hexadecimales', () => {
+      expect(isValidDeviceToken(TOKEN_A1)).toBe(true);
+      expect(isValidDeviceToken(TOKEN_A2.toUpperCase())).toBe(true);
+      expect(isValidDeviceToken(`  ${TOKEN_A1}  `)).toBe(true);
 
-      // Simular reinicio de la app (caché en memoria vacío, storage conserva el UUID)
-      _resetDeviceInfoCacheForTests();
-      const second = await getOrCreateDeviceId();
-      expect(second).toBe(first);
+      expect(isValidDeviceToken('')).toBe(false);
+      expect(isValidDeviceToken('a'.repeat(63))).toBe(false);
+      expect(isValidDeviceToken('a'.repeat(65))).toBe(false);
+      expect(isValidDeviceToken('g'.repeat(64))).toBe(false);
+      expect(isValidDeviceToken('123e4567-e89b-12d3-a456-426614174000')).toBe(false); // UUID != 64 hex
+      expect(isValidDeviceToken(12345)).toBe(false);
+      expect(isValidDeviceToken(null)).toBe(false);
+      expect(isValidDeviceToken(undefined)).toBe(false);
     });
 
-    it('deduplica llamadas concurrentes generando un único UUID', async () => {
+    it('normaliza correos recortando espacios y pasando a minúsculas', () => {
+      expect(normalizeAccountKey('  Carlos@VigVita.COM ')).toBe('carlos@vigvita.com');
+    });
+  });
+
+  describe('getDeviceTokenForUser y saveDeviceTokenForUser (secreto por cuenta)', () => {
+    it('retorna undefined si la cuenta no tiene token guardado (la app nunca genera uno)', async () => {
+      setPlatformProp('OS', 'ios');
+      expect(await getDeviceTokenForUser('nuevo@vigvita.com')).toBeUndefined();
+      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    });
+
+    it('guarda, recupera y reemplaza el device_token por cuenta (case-insensitive) sin sobrescribir otras cuentas', async () => {
+      setPlatformProp('OS', 'ios');
+
+      await saveDeviceTokenForUser('UsuarioA@VigVita.com', TOKEN_A1);
+      await saveDeviceTokenForUser('usuarioB@vigvita.com', TOKEN_B1);
+
+      expect(await getDeviceTokenForUser('usuarioa@vigvita.com')).toBe(TOKEN_A1);
+      expect(await getDeviceTokenForUser('usuarioB@vigvita.com')).toBe(TOKEN_B1);
+      expect(await getDeviceTokenForUser('usuarioC@vigvita.com')).toBeUndefined();
+
+      // Rotación del token de A no altera el de B
+      await saveDeviceTokenForUser('usuarioa@vigvita.com', TOKEN_A2);
+      expect(await getDeviceTokenForUser('usuarioa@vigvita.com')).toBe(TOKEN_A2);
+      expect(await getDeviceTokenForUser('usuarioB@vigvita.com')).toBe(TOKEN_B1);
+    });
+
+    it('serializa escrituras concurrentes de distintas cuentas sin perder ninguna entrada', async () => {
       setPlatformProp('OS', 'android');
-      const [id1, id2, id3] = await Promise.all([
-        getOrCreateDeviceId(),
-        getOrCreateDeviceId(),
-        getOrCreateDeviceId(),
+      await Promise.all([
+        saveDeviceTokenForUser('a@vigvita.com', TOKEN_A1),
+        saveDeviceTokenForUser('b@vigvita.com', TOKEN_B1),
       ]);
-      expect(id1).toBe(id2);
-      expect(id2).toBe(id3);
-      expect(isValidUuid(id1)).toBe(true);
+      expect(await getDeviceTokenForUser('a@vigvita.com')).toBe(TOKEN_A1);
+      expect(await getDeviceTokenForUser('b@vigvita.com')).toBe(TOKEN_B1);
     });
 
-    it('autorrepara si el valor guardado en storage está corrupto o no es UUID', async () => {
+    it('ignora tokens inválidos al guardar y omite valores corruptos en storage', async () => {
       setPlatformProp('OS', 'ios');
-      await AsyncStorage.setItem(DEVICE_ID_STORAGE_KEY, 'not-a-valid-uuid');
-      const healed = await getOrCreateDeviceId();
-      expect(isValidUuid(healed)).toBe(true);
-      expect(healed).not.toBe('not-a-valid-uuid');
-      expect(AsyncStorage.setItem).toHaveBeenLastCalledWith(DEVICE_ID_STORAGE_KEY, healed);
+      await saveDeviceTokenForUser('a@vigvita.com', 'not-64-hex');
+      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+
+      await AsyncStorage.setItem(
+        DEVICE_TOKENS_STORAGE_KEY,
+        JSON.stringify({ 'a@vigvita.com': 'corrupto', 'b@vigvita.com': TOKEN_B1 })
+      );
+      expect(await getDeviceTokenForUser('a@vigvita.com')).toBeUndefined();
+      expect(await getDeviceTokenForUser('b@vigvita.com')).toBe(TOKEN_B1);
     });
 
-    it('persiste y recupera device_id usando localforage en Web', async () => {
+    it('en Web guarda el secreto en localforage (igual que advisor_session) y NUNCA lo copia a window.localStorage', async () => {
       setPlatformProp('OS', 'web');
-      const webId = await getOrCreateDeviceId();
-      expect(isValidUuid(webId)).toBe(true);
-      expect(localforage.setItem).toHaveBeenCalledWith(DEVICE_ID_STORAGE_KEY, webId);
-
-      _resetDeviceInfoCacheForTests();
-      const reloaded = await getOrCreateDeviceId();
-      expect(reloaded).toBe(webId);
-    });
-
-    it('recupera device_id desde window.localStorage si localforage retorna null en Web', async () => {
-      setPlatformProp('OS', 'web');
-      const existingUuid = '550e8400-e29b-41d4-a716-446655440000';
+      const localStorageSetSpy = jest.fn();
       const origWindow = (global as any).window;
-      const store: Record<string, string> = { [DEVICE_ID_STORAGE_KEY]: existingUuid };
 
       Object.defineProperty(global, 'window', {
         value: {
           ...(origWindow || {}),
           localStorage: {
-            getItem: (k: string) => store[k] ?? null,
-            setItem: (k: string, v: string) => { store[k] = v; },
+            getItem: jest.fn(() => null),
+            setItem: localStorageSetSpy,
+            removeItem: jest.fn(),
           },
         },
         configurable: true,
@@ -139,9 +169,13 @@ describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
       });
 
       try {
-        const recovered = await getOrCreateDeviceId();
-        expect(recovered).toBe(existingUuid);
-        expect(localforage.setItem).toHaveBeenCalledWith(DEVICE_ID_STORAGE_KEY, existingUuid);
+        await saveDeviceTokenForUser('web@vigvita.com', TOKEN_A1);
+        expect(localforage.setItem).toHaveBeenCalledWith(
+          DEVICE_TOKENS_STORAGE_KEY,
+          expect.stringContaining(TOKEN_A1)
+        );
+        expect(localStorageSetSpy).not.toHaveBeenCalled();
+        expect(await getDeviceTokenForUser('web@vigvita.com')).toBe(TOKEN_A1);
       } finally {
         if (origWindow === undefined) {
           delete (global as any).window;
@@ -153,6 +187,62 @@ describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
           });
         }
       }
+    });
+  });
+
+  describe('cleanupLegacyDeviceId', () => {
+    it('elimina vigadn_device_id heredado de v18 cuando existe y no llama removeItem si no existe', async () => {
+      setPlatformProp('OS', 'ios');
+      await cleanupLegacyDeviceId();
+      expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+
+      await AsyncStorage.setItem(LEGACY_DEVICE_ID_STORAGE_KEY, '123e4567-e89b-12d3-a456-426614174000');
+      await cleanupLegacyDeviceId();
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith(LEGACY_DEVICE_ID_STORAGE_KEY);
+    });
+
+    it('elimina vigadn_device_id heredado tanto de localforage como de window.localStorage en Web', async () => {
+      setPlatformProp('OS', 'web');
+      await localforage.setItem(LEGACY_DEVICE_ID_STORAGE_KEY, '123e4567-e89b-12d3-a456-426614174000');
+
+      const removeSpy = jest.fn();
+      const origWindow = (global as any).window;
+      Object.defineProperty(global, 'window', {
+        value: {
+          ...(origWindow || {}),
+          localStorage: {
+            getItem: jest.fn(() => '123e4567-e89b-12d3-a456-426614174000'),
+            setItem: jest.fn(),
+            removeItem: removeSpy,
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      try {
+        await cleanupLegacyDeviceId();
+        expect(localforage.removeItem).toHaveBeenCalledWith(LEGACY_DEVICE_ID_STORAGE_KEY);
+        expect(removeSpy).toHaveBeenCalledWith(LEGACY_DEVICE_ID_STORAGE_KEY);
+      } finally {
+        if (origWindow === undefined) {
+          delete (global as any).window;
+        } else {
+          Object.defineProperty(global, 'window', {
+            value: origWindow,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
+    });
+
+    it('es seguro frente a claves de prototipo (__proto__, constructor, toString)', async () => {
+      setPlatformProp('OS', 'ios');
+      await saveDeviceTokenForUser('normal@vigvita.com', TOKEN_A1);
+      expect(await getDeviceTokenForUser('__proto__')).toBeUndefined();
+      expect(await getDeviceTokenForUser('constructor')).toBeUndefined();
+      expect(await getDeviceTokenForUser('toString')).toBeUndefined();
     });
   });
 
@@ -276,7 +366,7 @@ describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
   });
 
   describe('getDeviceName', () => {
-    it('lee Constants.deviceName en iOS y usa modelo si deviceName es genérico', async () => {
+    it('lee Constants.deviceName en iOS y usa modelo/platform si deviceName es genérico', async () => {
       setPlatformProp('OS', 'ios');
       (Constants as any).deviceName = 'iPad de Carlos';
       (Constants as any).platform = { ios: { model: 'iPad Air' } };
@@ -309,31 +399,43 @@ describe('Device Info & Persistent Device ID (API Desktop v18)', () => {
     });
   });
 
-  describe('getLoginDevicePayload y getAppReportDeviceMetadata', () => {
-    it('arma solo claves permitidas y no falla aunque AsyncStorage lance excepción', async () => {
+  describe('getLoginDevicePayload y getAppReportDeviceMetadata (API v19)', () => {
+    it('omite device_token si el usuario no tiene uno, nunca incluye device_id y aísla errores de storage', async () => {
       setPlatformProp('OS', 'ios');
       setPlatformProp('isPad', true);
       setPlatformProp('Version', '18.1');
       (Constants as any).deviceName = 'iPad Oficina';
 
       (AsyncStorage.getItem as jest.Mock).mockRejectedValueOnce(new Error('Storage failure'));
-      (AsyncStorage.setItem as jest.Mock).mockRejectedValueOnce(new Error('Storage failure'));
 
-      const payload = await getLoginDevicePayload();
-      expect(Object.keys(payload).every((k) => ['device_id', 'device_name', 'os', 'app_version'].includes(k))).toBe(true);
-      expect(isValidUuid(payload.device_id)).toBe(true);
+      const payload = await getLoginDevicePayload('nuevo@vigvita.com');
+      expect(Object.keys(payload).every((k) => ['device_token', 'device_name', 'os', 'app_version'].includes(k))).toBe(true);
+      expect((payload as any).device_id).toBeUndefined();
+      expect(payload.device_token).toBeUndefined();
       expect(payload.device_name).toBe('iPad Oficina');
       expect(payload.os).toBe('iPadOS 18.1');
       expect(payload.app_version).toBe(APP_VERSION);
     });
 
-    it('getAppReportDeviceMetadata garantiza app_version y os obligatorios no vacíos', async () => {
+    it('incluye device_token únicamente cuando existe para ese correo', async () => {
+      setPlatformProp('OS', 'ios');
+      await saveDeviceTokenForUser('asesor@vigvita.com', TOKEN_A1);
+
+      const withToken = await getLoginDevicePayload('asesor@vigvita.com');
+      expect(withToken.device_token).toBe(TOKEN_A1);
+      expect((withToken as any).device_id).toBeUndefined();
+
+      const otherUser = await getLoginDevicePayload('otro@vigvita.com');
+      expect(otherUser.device_token).toBeUndefined();
+    });
+
+    it('getAppReportDeviceMetadata devuelve solo app_version y os (sin device_id ni device_token)', async () => {
       const meta = await getAppReportDeviceMetadata();
+      expect(Object.keys(meta).sort()).toEqual(['app_version', 'os']);
       expect(meta.app_version.length).toBeGreaterThan(0);
       expect(meta.app_version.length).toBeLessThanOrEqual(MAX_APP_VERSION_CHARS);
       expect(meta.os.length).toBeGreaterThan(0);
       expect(meta.os.length).toBeLessThanOrEqual(MAX_OS_CHARS);
-      expect(isValidUuid(meta.device_id)).toBe(true);
     });
   });
 });
