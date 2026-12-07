@@ -47,6 +47,13 @@ if (RN.Alert) {
 
 // 6. Mock Logger
 jest.mock('./utils/logger', () => ({
+  sanitizeDiagnosticText: (text) =>
+    !text
+      ? ''
+      : String(text)
+          .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, 'Bearer [REDACTED]')
+          .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
+          .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"'),
   Logger: {
     info: jest.fn(),
     warn: jest.fn(),

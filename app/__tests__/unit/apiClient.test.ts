@@ -169,5 +169,28 @@ describe('API Client (API Desktop v16)', () => {
       expect(parsed.kind).toBe('error_code');
       expect(parsed.fields.error).toBe('missing_required_fields');
     });
+
+    it('traduce los errores 422 de POST /api/app-reports (API v18)', () => {
+      const body = JSON.stringify({
+        errors: {
+          app_version: 'too_long',
+          os: 'required',
+          comment: 'too_long',
+          log: 'too_long',
+        },
+      });
+      const parsed = parse422Error(body);
+      expect(parsed.kind).toBe('validation');
+      expect(parsed.fields).toEqual({
+        app_version: 'too_long',
+        os: 'required',
+        comment: 'too_long',
+        log: 'too_long',
+      });
+      expect(parsed.userMessage).toContain('32 caracteres');
+      expect(parsed.userMessage).toContain('sistema operativo');
+      expect(parsed.userMessage).toContain('2000 caracteres');
+      expect(parsed.userMessage).toContain('5 MiB UTF-8');
+    });
   });
 });

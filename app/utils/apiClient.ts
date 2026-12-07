@@ -1,13 +1,13 @@
 /**
- * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v17.
+ * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v18.
  *
  * Responsabilidades:
  * - Centralizar la URL base (todos los `/api/*` responden solo en https://panel.vigvita.com.mx).
  * - Manejar `429 Too Many Requests` (`text/plain`) con backoff exponencial + jitter y reintento.
- * - Configurar timeout de red mayor al `write: 10s` del servidor.
+ * - Configurar timeout de red mayor al `write: 10s` del servidor (y 65s específico para `/api/app-reports`).
  * - Distinguir fallos de autenticación (`404 text/plain` / `401`) de errores de negocio
  *   (`403 not_authorized_for_advisor` y `404 some_advisors_not_found` en `application/json`).
- * - Parsear ambos formatos de `422` en v16: validación `{ "errors": { ... } }` y tipo JSON
+ * - Parsear ambos formatos de `422`: validación `{ "errors": { ... } }` y tipo JSON
  *   incorrecto `{ "field_name": "invalid" }` en nivel raíz.
  */
 
@@ -17,6 +17,16 @@ export const DEFAULT_API_BASE_URL = "https://panel.vigvita.com.mx";
 export const MAX_REQUEST_BODY_BYTES = 5 * 1024 * 1024; // 5 MB (global_specs.constraints.max_body_size)
 export const SAFE_BATCH_BODY_BYTES = 4 * 1024 * 1024; // Margen de seguridad antes de chunkear
 export const DEFAULT_CLIENT_TIMEOUT_MS = 20000; // > server write timeout (10s)
+
+// Constantes de contrato para POST /api/app-reports y /api/login (API Desktop v18)
+export const LOGIN_MAX_DEVICE_NAME_CHARS = 100;
+export const APP_REPORT_MAX_APP_VERSION_CHARS = 32;
+export const APP_REPORT_MAX_OS_CHARS = 50;
+export const APP_REPORT_MAX_COMMENT_CHARS = 2000;
+export const APP_REPORT_MAX_LOG_BYTES = 5 * 1024 * 1024; // 5 MiB (5,242,880 bytes UTF-8)
+export const APP_REPORT_MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB (10,485,760 bytes enviados)
+export const APP_REPORT_SAFE_BODY_BYTES = APP_REPORT_MAX_BODY_BYTES - 4096; // Margen de seguridad 4 KiB
+export const APP_REPORT_TIMEOUT_MS = 65000; // > límite de 1 minuto del servidor para subida de reporte
 
 const isTestEnv = (): boolean =>
   typeof process !== "undefined" && Boolean(process.env?.JEST_WORKER_ID);
@@ -257,6 +267,38 @@ const translateFieldError = (fieldPath: string, slug: string): string => {
 
   if (/^clients\[\d+\]\.accompaniment_status$/.test(fieldPath)) {
     return "El estatus de acompañamiento del prospecto no es válido.";
+  }
+
+  // Campos de validación de POST /api/app-reports (API Desktop v18)
+  if (fieldPath === "app_version") {
+    if (normalizedSlug === "required") {
+      return "La versión de la aplicación es obligatoria.";
+    }
+    if (normalizedSlug === "too_long") {
+      return "La versión de la aplicación excede el límite de 32 caracteres.";
+    }
+  }
+
+  if (fieldPath === "os") {
+    if (normalizedSlug === "required") {
+      return "La información del sistema operativo es obligatoria.";
+    }
+    if (normalizedSlug === "too_long") {
+      return "La información del sistema operativo excede el límite de 50 caracteres.";
+    }
+  }
+
+  if (fieldPath === "comment" && normalizedSlug === "too_long") {
+    return "El comentario excede el límite máximo de 2000 caracteres.";
+  }
+
+  if (fieldPath === "log") {
+    if (normalizedSlug === "required") {
+      return "El registro de diagnóstico no puede estar vacío.";
+    }
+    if (normalizedSlug === "too_long") {
+      return "El registro de diagnóstico excede el límite de 5 MiB UTF-8.";
+    }
   }
 
   return `Campo inválido (${fieldPath}: ${slug}).`;

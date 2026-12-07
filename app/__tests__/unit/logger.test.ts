@@ -122,4 +122,81 @@ describe('Logger Service', () => {
       Platform.OS = origPlatform;
     }
   });
+
+  it('sanitizeDiagnosticText redacta tokens Bearer opacos, JWT, password y token en JSON', () => {
+    const { sanitizeDiagnosticText } = jest.requireActual('../../utils/logger');
+    const raw =
+      'Authorization: Bearer opaque-session-token-99999 {"token":"secret-tok-123","password":"MyPassword!"}';
+    const clean = sanitizeDiagnosticText(raw);
+    expect(clean).not.toContain('opaque-session-token-99999');
+    expect(clean).not.toContain('secret-tok-123');
+    expect(clean).not.toContain('MyPassword!');
+    expect(clean).toContain('Bearer [REDACTED]');
+    expect(clean).toContain('"token":"[REDACTED]"');
+    expect(clean).toContain('"password":"[REDACTED]"');
+  });
+
+  it('Preserva eventos registrados durante el arranque antes de finalizar init()', async () => {
+    const storedEntry = [
+      { timestamp: '2026-12-01T10:00:00.000Z', level: 'INFO', message: 'Evento previo en disco' },
+    ];
+    let resolveGetItem!: (val: string | null) => void;
+    (AsyncStorage.getItem as jest.Mock).mockImplementationOnce(
+      () => new Promise<string | null>((resolve) => { resolveGetItem = resolve; })
+    );
+
+    // Aislar instancia nueva para simular arranque frío
+    let FreshLogger: any;
+    jest.isolateModules(() => {
+      FreshLogger = jest.requireActual('../../utils/logger').Logger;
+    });
+
+    FreshLogger.error('Crash temprano de arranque');
+    resolveGetItem(JSON.stringify(storedEntry));
+
+    const formatted = await FreshLogger.getLogsFormatted();
+    expect(formatted).toContain('Evento previo en disco');
+    expect(formatted).toContain('Crash temprano de arranque');
+  });
+
+  it('NO duplica logs almacenados si init() y getLogsFormatted() corren concurrentemente', async () => {
+    const storedEntry = [
+      { timestamp: '2026-12-01T10:00:00.000Z', level: 'INFO', message: 'Unico evento en disco' },
+    ];
+    let resolveGetItem!: (val: string | null) => void;
+    (AsyncStorage.getItem as jest.Mock).mockImplementationOnce(
+      () => new Promise<string | null>((resolve) => { resolveGetItem = resolve; })
+    );
+
+    let FreshLogger: any;
+    jest.isolateModules(() => {
+      FreshLogger = jest.requireActual('../../utils/logger').Logger;
+    });
+
+    // Disparar dos lecturas mientras el init() del constructor aún está pendiente
+    const p1 = FreshLogger.getLogsFormatted();
+    const p2 = FreshLogger.getLogsFormatted();
+    resolveGetItem(JSON.stringify(storedEntry));
+
+    const [f1, f2] = await Promise.all([p1, p2]);
+    expect(f1).toBe(f2);
+    const occurrences = (f1.match(/Unico evento en disco/g) || []).length;
+    expect(occurrences).toBe(1);
+  });
+
+  it('Sigue persistiendo nuevos logs aunque el storage inicial tuviera JSON corrupto', async () => {
+    (AsyncStorage.getItem as jest.Mock).mockResolvedValueOnce('{corrupted-json');
+
+    let FreshLogger: any;
+    jest.isolateModules(() => {
+      FreshLogger = jest.requireActual('../../utils/logger').Logger;
+    });
+
+    await FreshLogger.getLogsFormatted();
+    FreshLogger.info('Nuevo evento tras recuperación');
+    expect(AsyncStorage.setItem).toHaveBeenCalledWith(
+      'vigadn_app_logs',
+      expect.stringContaining('Nuevo evento tras recuperación')
+    );
+  });
 });

@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { CustomScrollView } from '../../components/CustomScrollView';
-import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Modal, Linking, Platform, SafeAreaView, Animated, Alert, TextInput } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Modal, Linking, Platform, SafeAreaView, Animated, TextInput, ActivityIndicator, KeyboardAvoidingView } from 'react-native';
 import { FontAwesome } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { Logger } from '../../utils/logger';
 import { useFinancialData } from '../../context/FinancialContext';
+import { APP_VERSION, APP_RELEASE_NOTES, APP_RELEASE_NOTES_URL } from '../../constants/AppInfo';
+import { APP_REPORT_MAX_COMMENT_CHARS } from '../../utils/apiClient';
 
 // --- COLORES (Consistentes con Tablero) ---
 const COLORS = {
@@ -20,14 +21,22 @@ const COLORS = {
 
 export default function ConfiguracionScreen() {
     const router = useRouter();
-    const { logout } = useFinancialData();
+    const {
+        logout,
+        showAlert,
+        isOnline,
+        canSendReports,
+        isSendingReport,
+        sendAppReport,
+    } = useFinancialData();
     const [modalNotasVisible, setModalNotasVisible] = useState(false);
     const [modalLogoutVisible, setModalLogoutVisible] = useState(false);
 
-    // --- ESTADOS CONTRASEÑA LOGS ---
-    const [modalLogPasswordVisible, setModalLogPasswordVisible] = useState(false);
-    const [logPassword, setLogPassword] = useState("");
-    const ADMIN_PASSWORD = "VIG-ADN-7249"; // Contraseña interna para descargar logs
+    // --- ESTADOS ENVÍO DE REPORTE (API Desktop v18: POST /api/app-reports) ---
+    const [modalReportVisible, setModalReportVisible] = useState(false);
+    const [reportComment, setReportComment] = useState("");
+    const [reportError, setReportError] = useState<string | null>(null);
+    const commentCharCount = Array.from(reportComment).length;
 
     const handleLogout = () => {
         setModalLogoutVisible(true);
@@ -35,6 +44,8 @@ export default function ConfiguracionScreen() {
 
     const confirmLogout = async () => {
         setModalLogoutVisible(false);
+        setReportComment("");
+        setReportError(null);
         await logout();
         router.replace('/');
     };
@@ -58,40 +69,44 @@ export default function ConfiguracionScreen() {
         ]).start();
     }, []);
 
-    const handleDownloadLogs = () => {
-        setLogPassword("");
-        setModalLogPasswordVisible(true);
+    const handleOpenReportModal = () => {
+        setReportError(null);
+        setModalReportVisible(true);
     };
 
-    const verifyAndDownloadLogs = async () => {
-        if (logPassword !== ADMIN_PASSWORD) {
-            Alert.alert("Acceso Denegado", "Contraseña incorrecta.");
+    const handleCloseReportModal = () => {
+        if (isSendingReport) return;
+        setModalReportVisible(false);
+        setReportError(null);
+    };
+
+    const handleSendReport = async () => {
+        if (isSendingReport) return;
+        setReportError(null);
+
+        const result = await sendAppReport(reportComment);
+        if (result.ok) {
+            setReportComment("");
+            setReportError(null);
+            setModalReportVisible(false);
+            showAlert(result.userMessage);
             return;
         }
 
-        setModalLogPasswordVisible(false);
-
-        try {
-            const logsText = await Logger.getLogsFormatted();
-            const filename = `vigadn_logs_${new Date().toISOString().split('T')[0]}.txt`;
-
-            if (Platform.OS === 'web') {
-                const blob = new Blob([logsText], { type: 'text/plain;charset=utf-8' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-            } else {
-                alert('La descarga de archivos directos requiere entorno Web o Tauri.');
-            }
-        } catch (e) {
-            alert('Error al generar el archivo de registros.');
-            Logger.error('Error al generar archivo de logs', e);
+        if (result.code === "session_expired") {
+            setModalReportVisible(false);
+            router.replace('/');
+            return;
         }
+
+        if (result.code === "role_not_allowed") {
+            setModalReportVisible(false);
+            showAlert(result.userMessage);
+            return;
+        }
+
+        // Conservar el comentario escrito para que el usuario pueda reintentar sin perderlo
+        setReportError(result.userMessage);
     };
 
     return (
@@ -138,35 +153,37 @@ export default function ConfiguracionScreen() {
                             </View>
                             <View style={styles.optionTextContainer}>
                                 <Text style={styles.optionTitle}>Notas de versión</Text>
-                                <Text style={styles.optionDesc}>Descubre las novedades de VigADN v1.3.14</Text>
+                                <Text style={styles.optionDesc}>Descubre las novedades de VigADN v{APP_VERSION}</Text>
                             </View>
                             <FontAwesome name="chevron-right" size={14} color={COLORS.textoGris} />
                         </TouchableOpacity>
                     </Animated.View>
 
-                    <Animated.View style={[styles.card, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
-                        <View style={styles.cardHeaderRow}>
-                            <View style={[styles.iconBox, { backgroundColor: '#dcfce7' }]}>
-                                <FontAwesome name="support" size={16} color={COLORS.verde} />
+                    {canSendReports && (
+                        <Animated.View style={[styles.card, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
+                            <View style={styles.cardHeaderRow}>
+                                <View style={[styles.iconBox, { backgroundColor: '#dcfce7' }]}>
+                                    <FontAwesome name="support" size={16} color={COLORS.verde} />
+                                </View>
+                                <Text style={styles.cardTitle}>Soporte Técnico</Text>
                             </View>
-                            <Text style={styles.cardTitle}>Soporte Técnico</Text>
-                        </View>
 
-                        <TouchableOpacity
-                            style={styles.optionItem}
-                            onPress={handleDownloadLogs}
-                            activeOpacity={0.7}
-                        >
-                            <View style={styles.optionIconContainer}>
-                                <FontAwesome name="file-text-o" size={20} color={COLORS.verde} />
-                            </View>
-                            <View style={styles.optionTextContainer}>
-                                <Text style={styles.optionTitle}>Descargar registros (Logs)</Text>
-                                <Text style={styles.optionDesc}>Genera un archivo con eventos de la app para soporte</Text>
-                            </View>
-                            <FontAwesome name="download" size={14} color={COLORS.textoGris} />
-                        </TouchableOpacity>
-                    </Animated.View>
+                            <TouchableOpacity
+                                style={styles.optionItem}
+                                onPress={handleOpenReportModal}
+                                activeOpacity={0.7}
+                            >
+                                <View style={styles.optionIconContainer}>
+                                    <FontAwesome name="paper-plane" size={18} color={COLORS.verde} />
+                                </View>
+                                <View style={styles.optionTextContainer}>
+                                    <Text style={styles.optionTitle}>Enviar reporte de soporte</Text>
+                                    <Text style={styles.optionDesc}>Envía los registros de diagnóstico al administrador del sistema</Text>
+                                </View>
+                                <FontAwesome name="chevron-right" size={14} color={COLORS.textoGris} />
+                            </TouchableOpacity>
+                        </Animated.View>
+                    )}
 
                     <Animated.View style={[styles.card, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
                         <View style={styles.cardHeaderRow}>
@@ -193,7 +210,7 @@ export default function ConfiguracionScreen() {
                     </Animated.View>
 
                     <View style={{ height: 40 }} />
-                    <Text style={{ textAlign: 'center', fontSize: 10, color: '#d1d5db', letterSpacing: 1 }}>VIGADN v1.3.14</Text>
+                    <Text style={{ textAlign: 'center', fontSize: 10, color: '#d1d5db', letterSpacing: 1 }}>VIGADN v{APP_VERSION}</Text>
                     <View style={{ height: 80 }} />
                 </CustomScrollView>
 
@@ -206,7 +223,7 @@ export default function ConfiguracionScreen() {
                                 <View style={{ flex: 1 }}>
                                     <Text style={styles.modalSubtitleCierre}>Notas de Versión</Text>
                                     <Text style={styles.modalTitleCierre} numberOfLines={1}>Novedades de VigADN</Text>
-                                    <Text style={styles.modalClientDate}>Versión 1.3.14</Text>
+                                    <Text style={styles.modalClientDate}>Versión {APP_VERSION}</Text>
                                 </View>
                                 <TouchableOpacity style={styles.closeBtnIcon} onPress={() => setModalNotasVisible(false)}>
                                     <FontAwesome name="times" size={16} color={COLORS.textoGris} />
@@ -214,13 +231,25 @@ export default function ConfiguracionScreen() {
                             </View>
 
                             <CustomScrollView style={{ width: '100%', maxHeight: 350, marginBottom: 10, paddingRight: 5 }} showsVerticalScrollIndicator={true}>
-                                <Text style={{ fontSize: 15, fontWeight: 'bold', color: COLORS.azul1, marginTop: 5, marginBottom: 8 }}>Generales (v1.3.14):</Text>
-                                <Text style={{ fontSize: 14, color: COLORS.textoGris, lineHeight: 22, textAlign: 'left', marginBottom: 15 }}>
-                                    • <Text style={{ fontWeight: 'bold' }}>Protección de ADNs:</Text> Actualización inmediata del tablero tras sincronizaciones parciales, respaldo automático local de todos los ADNs sincronizados, preservación estricta de asesor asignado al re-guardar y confirmación reforzada al eliminar pendientes.
-                                </Text>
+                                {APP_RELEASE_NOTES.map((section, sectionIdx) => (
+                                    <View key={`${section.sectionTitle}-${sectionIdx}`} style={{ marginBottom: 12 }}>
+                                        <Text style={{ fontSize: 15, fontWeight: 'bold', color: COLORS.azul1, marginTop: 5, marginBottom: 8 }}>
+                                            {section.sectionTitle} (v{APP_VERSION}):
+                                        </Text>
+                                        {section.items.map((item, itemIdx) => (
+                                            <Text
+                                                key={`${sectionIdx}-${itemIdx}`}
+                                                style={{ fontSize: 14, color: COLORS.textoGris, lineHeight: 22, textAlign: 'left', marginBottom: 8 }}
+                                            >
+                                                • {item.title ? <Text style={{ fontWeight: 'bold' }}>{item.title}: </Text> : null}
+                                                {item.description}
+                                            </Text>
+                                        ))}
+                                    </View>
+                                ))}
                             </CustomScrollView>
 
-                            <TouchableOpacity onPress={() => Linking.openURL('https://panel.vigvita.com.mx/vigadn/release-notes')} style={{ marginBottom: 20, paddingVertical: 5 }}>
+                            <TouchableOpacity onPress={() => Linking.openURL(APP_RELEASE_NOTES_URL)} style={{ marginBottom: 20, paddingVertical: 5 }}>
                                 <Text style={{ fontSize: 14, color: COLORS.azul2, textAlign: 'center', textDecorationLine: 'underline', fontWeight: 'bold' }}>
                                     Ver todas las notas de versiones
                                 </Text>
@@ -275,63 +304,131 @@ export default function ConfiguracionScreen() {
                     </View>
                 </Modal>
 
-                {/* --- MODAL CONTRASEÑA LOGS --- */}
-                <Modal visible={modalLogPasswordVisible} animationType="fade" transparent>
-                    <View style={styles.modalOverlayCierre}>
-                        <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={() => setModalLogPasswordVisible(false)} />
+                {/* --- MODAL ENVIAR REPORTE DE SOPORTE (API Desktop v18) --- */}
+                <Modal
+                    visible={modalReportVisible}
+                    animationType="fade"
+                    transparent
+                    onRequestClose={handleCloseReportModal}
+                >
+                    <KeyboardAvoidingView
+                        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+                        style={styles.modalOverlayCierre}
+                    >
+                        <TouchableOpacity
+                            style={StyleSheet.absoluteFill}
+                            activeOpacity={1}
+                            onPress={handleCloseReportModal}
+                            disabled={isSendingReport}
+                        />
                         <View style={styles.modalContentCierre}>
                             <View style={styles.modalHeaderCierre}>
                                 <View style={{ flex: 1 }}>
-                                    <Text style={[styles.modalSubtitleCierre, { color: COLORS.verde }]}>Autorización</Text>
-                                    <Text style={styles.modalTitleCierre} numberOfLines={1}>Código de Acceso</Text>
+                                    <Text style={[styles.modalSubtitleCierre, { color: COLORS.verde }]}>Soporte Técnico</Text>
+                                    <Text style={styles.modalTitleCierre} numberOfLines={1}>Enviar Reporte</Text>
                                 </View>
-                                <TouchableOpacity style={styles.closeBtnIcon} onPress={() => setModalLogPasswordVisible(false)}>
+                                <TouchableOpacity
+                                    style={[styles.closeBtnIcon, isSendingReport && { opacity: 0.4 }]}
+                                    onPress={handleCloseReportModal}
+                                    disabled={isSendingReport}
+                                >
                                     <FontAwesome name="times" size={16} color={COLORS.textoGris} />
                                 </TouchableOpacity>
                             </View>
 
-                            <Text style={{ fontSize: 14, color: COLORS.textoGris, textAlign: 'center', marginBottom: 20 }}>
-                                Introduce el código interno de diagnóstico para generar y descargar los registros.
-                            </Text>
+                            <View style={styles.reportInfoBox}>
+                                <FontAwesome name="info-circle" size={16} color={COLORS.azul1} style={{ marginRight: 10, marginTop: 2 }} />
+                                <Text style={styles.reportInfoText}>
+                                    Se adjuntarán automáticamente la versión (v{APP_VERSION}), sistema operativo y los registros técnicos recientes. No se incluyen contraseñas ni tokens de sesión.
+                                </Text>
+                            </View>
 
-                            <View style={{ width: '100%', marginBottom: 25 }}>
+                            {!isOnline && (
+                                <View style={styles.reportWarningBox}>
+                                    <FontAwesome name="wifi" size={14} color="#d97706" style={{ marginRight: 8 }} />
+                                    <Text style={styles.reportWarningText}>
+                                        Sin conexión a internet. Conéctate para poder enviar el reporte.
+                                    </Text>
+                                </View>
+                            )}
+
+                            <View style={{ width: '100%', marginBottom: 16 }}>
+                                <View style={styles.reportLabelRow}>
+                                    <Text style={styles.reportLabel}>Descripción del problema (opcional)</Text>
+                                    <Text
+                                        style={[
+                                            styles.reportCounter,
+                                            commentCharCount >= APP_REPORT_MAX_COMMENT_CHARS && { color: '#ef4444' },
+                                        ]}
+                                    >
+                                        {commentCharCount} / {APP_REPORT_MAX_COMMENT_CHARS}
+                                    </Text>
+                                </View>
                                 <TextInput
-                                    style={{
-                                        width: '100%',
-                                        backgroundColor: COLORS.grisInput,
-                                        borderRadius: 12,
-                                        padding: 14,
-                                        fontSize: 16,
-                                        textAlign: 'center',
-                                        color: COLORS.negro,
-                                        fontWeight: 'bold'
-                                    }}
-                                    placeholder="Contraseña"
+                                    style={[styles.reportTextArea, isSendingReport && { opacity: 0.6 }]}
+                                    placeholder="Cuéntanos qué ocurrió o qué acción estabas realizando..."
                                     placeholderTextColor="#9ca3af"
-                                    secureTextEntry
-                                    value={logPassword}
-                                    onChangeText={setLogPassword}
-                                    onSubmitEditing={verifyAndDownloadLogs}
-                                    autoFocus
+                                    multiline
+                                    numberOfLines={4}
+                                    maxLength={APP_REPORT_MAX_COMMENT_CHARS}
+                                    textAlignVertical="top"
+                                    editable={!isSendingReport}
+                                    value={reportComment}
+                                    onChangeText={(text) => {
+                                        setReportComment(text);
+                                        if (reportError) setReportError(null);
+                                    }}
                                 />
                             </View>
 
+                            {reportError && (
+                                <View style={styles.reportErrorBox}>
+                                    <FontAwesome name="exclamation-circle" size={15} color="#ef4444" style={{ marginRight: 8, marginTop: 1 }} />
+                                    <Text style={styles.reportErrorText}>{reportError}</Text>
+                                </View>
+                            )}
+
+                            {isSendingReport && (
+                                <View style={styles.reportProgressRow}>
+                                    <ActivityIndicator size="small" color={COLORS.verde} style={{ marginRight: 10 }} />
+                                    <Text style={styles.reportProgressText}>
+                                        Enviando reporte al administrador... Esto puede tardar hasta 1 minuto.
+                                    </Text>
+                                </View>
+                            )}
+
                             <View style={{ flexDirection: 'row', width: '100%', gap: 12 }}>
                                 <TouchableOpacity
-                                    style={{ flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#f3f4f6', alignItems: 'center' }}
-                                    onPress={() => setModalLogPasswordVisible(false)}>
+                                    style={[
+                                        { flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#f3f4f6', alignItems: 'center' },
+                                        isSendingReport && { opacity: 0.5 },
+                                    ]}
+                                    onPress={handleCloseReportModal}
+                                    disabled={isSendingReport}
+                                >
                                     <Text style={{ fontWeight: 'bold', color: COLORS.textoGris, fontSize: 15 }}>Cancelar</Text>
                                 </TouchableOpacity>
 
                                 <TouchableOpacity
-                                    style={{ flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: COLORS.verde, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8 }}
-                                    onPress={verifyAndDownloadLogs}>
-                                    <FontAwesome name="unlock" size={14} color="#fff" />
-                                    <Text style={{ fontWeight: 'bold', color: '#fff', fontSize: 15 }}>Desbloquear</Text>
+                                    style={[
+                                        { flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: COLORS.verde, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8 },
+                                        (isSendingReport || !isOnline) && { opacity: 0.5 },
+                                    ]}
+                                    onPress={handleSendReport}
+                                    disabled={isSendingReport || !isOnline}
+                                >
+                                    {isSendingReport ? (
+                                        <ActivityIndicator size="small" color="#fff" />
+                                    ) : (
+                                        <FontAwesome name="paper-plane" size={14} color="#fff" />
+                                    )}
+                                    <Text style={{ fontWeight: 'bold', color: '#fff', fontSize: 15 }}>
+                                        {isSendingReport ? "Enviando..." : "Enviar"}
+                                    </Text>
                                 </TouchableOpacity>
                             </View>
                         </View>
-                    </View>
+                    </KeyboardAvoidingView>
                 </Modal>
             </View>
         </SafeAreaView>
@@ -521,5 +618,94 @@ const styles = StyleSheet.create({
         backgroundColor: '#f3f4f6',
         justifyContent: 'center',
         alignItems: 'center',
+    },
+    reportInfoBox: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        backgroundColor: '#eff6ff',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 14,
+    },
+    reportInfoText: {
+        flex: 1,
+        fontSize: 12,
+        color: COLORS.azul1,
+        lineHeight: 18,
+    },
+    reportWarningBox: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#fffbeb',
+        borderRadius: 12,
+        padding: 10,
+        marginBottom: 14,
+        borderWidth: 1,
+        borderColor: '#fde68a',
+    },
+    reportWarningText: {
+        flex: 1,
+        fontSize: 12,
+        color: '#b45309',
+        fontWeight: '600',
+    },
+    reportLabelRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 6,
+    },
+    reportLabel: {
+        fontSize: 12,
+        fontWeight: '600',
+        color: COLORS.textoGris,
+    },
+    reportCounter: {
+        fontSize: 11,
+        color: '#9ca3af',
+        fontWeight: '600',
+    },
+    reportTextArea: {
+        width: '100%',
+        minHeight: 110,
+        maxHeight: 180,
+        backgroundColor: COLORS.grisInput,
+        borderRadius: 12,
+        padding: 12,
+        fontSize: 14,
+        color: COLORS.negro,
+        fontWeight: '500',
+    },
+    reportErrorBox: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        backgroundColor: '#fef2f2',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 14,
+        borderWidth: 1,
+        borderColor: '#fecaca',
+    },
+    reportErrorText: {
+        flex: 1,
+        fontSize: 13,
+        color: '#b91c1c',
+        lineHeight: 18,
+    },
+    reportProgressRow: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginBottom: 14,
+        paddingHorizontal: 4,
+    },
+    reportProgressText: {
+        flex: 1,
+        fontSize: 12,
+        color: COLORS.textoGris,
+        lineHeight: 17,
     },
 });

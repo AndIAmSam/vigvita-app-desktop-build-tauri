@@ -8,6 +8,9 @@ import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { FinancialProvider, useFinancialData } from '../../context/FinancialContext';
 import { FIXTURES } from '../setup/testSetup';
+import { isValidUuid } from '../../utils/utf8';
+import { APP_VERSION } from '../../constants/AppInfo';
+import { DEVICE_ID_STORAGE_KEY, _resetDeviceInfoCacheForTests } from '../../utils/deviceInfo';
 
 let ctx: any;
 const Extractor = () => { ctx = useFinancialData(); return null; };
@@ -29,6 +32,7 @@ describe('Auth — Login, Logout, Session Management', () => {
   beforeEach(async () => {
     originalFetch = global.fetch;
     global.__clearTestStorage?.();
+    _resetDeviceInfoCacheForTests();
     jest.clearAllMocks();
     root = await mountProvider();
     await act(async () => { jest.runAllTimers(); });
@@ -629,5 +633,502 @@ describe('Auth — Login, Logout, Session Management', () => {
 
     expect(ctx.advisor).toBeNull();
     expect(mockStorage.removeItem).toHaveBeenCalledWith('advisor_session');
+  });
+
+  // --- API DESKTOP V18: TELEMETRÍA EN LOGIN Y POST /api/app-reports ---
+  describe('API v18 — Telemetría de dispositivo en login y POST /api/app-reports', () => {
+    it('envía device_id (UUID v4), os y app_version en POST /api/login?api=true y conserva el mismo device_id tras logout', async () => {
+      const loginBodies: any[] = [];
+      global.fetch = jest.fn((url: string, opts?: any) => {
+        if (url.includes('/api/login')) {
+          loginBodies.push(JSON.parse(opts.body));
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'v18-token',
+              name: 'Asesor V18',
+              redirect: '/advisor/home',
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [], status: 'success' }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('asesor@vigvita.com', 'secret');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      expect(loginBodies).toHaveLength(1);
+      const firstBody = loginBodies[0];
+      expect(Object.keys(firstBody).every((k) => ['email', 'password', 'device_id', 'device_name', 'os', 'app_version'].includes(k))).toBe(true);
+      expect(isValidUuid(firstBody.device_id)).toBe(true);
+      expect(typeof firstBody.os).toBe('string');
+      expect(firstBody.os.length).toBeGreaterThan(0);
+      expect(firstBody.os.length).toBeLessThanOrEqual(50);
+      expect(firstBody.app_version).toBe(APP_VERSION);
+
+      // Logout NO debe borrar device_id
+      await act(async () => {
+        await ctx.logout();
+      });
+      const mockStorage = require('@react-native-async-storage/async-storage');
+      expect(mockStorage.removeItem).not.toHaveBeenCalledWith(DEVICE_ID_STORAGE_KEY);
+
+      // Segundo login debe enviar EXACTAMENTE el mismo device_id
+      await act(async () => {
+        await ctx.login('otro@vigvita.com', 'secret2');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      expect(loginBodies).toHaveLength(2);
+      expect(loginBodies[1].device_id).toBe(firstBody.device_id);
+    });
+
+    it('permite enviar reportes a POST /api/app-reports para Advisor_Trainee y Training (sin habilitar perfiles/equipo)', async () => {
+      const reportCalls: Array<{ body: any; auth: string }> = [];
+      const allUrls: string[] = [];
+
+      global.fetch = jest.fn((url: string, opts?: any) => {
+        allUrls.push(url);
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'trainee-v18-token',
+              name: 'Trainee V18',
+              redirect: '/trainee/calendar',
+              training: true,
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          reportCalls.push({
+            body: JSON.parse(opts.body),
+            auth: opts.headers.Authorization,
+          });
+          return Promise.resolve({
+            ok: true,
+            status: 201,
+            headers: new Map([['content-type', 'application/json']]),
+            text: () => Promise.resolve(JSON.stringify({ status: 'success' })),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('trainee@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      expect(ctx.advisor.training).toBe(true);
+      expect(ctx.canSendReports).toBe(true);
+
+      let reportRes: any;
+      await act(async () => {
+        reportRes = await ctx.sendAppReport('Reporte desde modo capacitación');
+      });
+
+      expect(reportRes.ok).toBe(true);
+      expect(reportCalls).toHaveLength(1);
+      expect(reportCalls[0].auth).toBe('Bearer trainee-v18-token');
+      expect(reportCalls[0].body.app_version).toBe(APP_VERSION);
+      expect(reportCalls[0].body.comment).toBe('Reporte desde modo capacitación');
+      expect(reportCalls[0].body.log.length).toBeGreaterThan(0);
+      expect(allUrls.some((u) => u.includes('/api/profiles'))).toBe(false);
+      expect(allUrls.some((u) => u.includes('/api/profile-advisors'))).toBe(false);
+    });
+
+    it('oculta y bloquea sendAppReport para roles web-only fuera de los 5 permitidos', async () => {
+      const reportSpy = jest.fn();
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'billing-token',
+              name: 'Usuario Cobranza',
+              redirect: '/billing/receipts',
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          reportSpy();
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('cobranza@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      expect(ctx.canSendReports).toBe(false);
+
+      let reportRes: any;
+      await act(async () => {
+        reportRes = await ctx.sendAppReport('Intento bloqueado');
+      });
+
+      expect(reportRes.ok).toBe(false);
+      expect(reportRes.code).toBe('role_not_allowed');
+      expect(reportSpy).not.toHaveBeenCalled();
+    });
+
+    it('desambigua 404 en POST /api/app-reports: si /api/me/access-status devuelve 200 conserva sesión y oculta acción', async () => {
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'unknown-role-token',
+              name: 'Rol Especial',
+              redirect: '/custom/home',
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            headers: new Map([['content-type', 'text/plain']]),
+            text: () => Promise.resolve('Not Found'),
+          });
+        }
+        if (url.includes('/api/me/access-status')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ access_expires_at: null }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('especial@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      let reportRes: any;
+      await act(async () => {
+        reportRes = await ctx.sendAppReport('Prueba 404 rol');
+      });
+
+      expect(reportRes.ok).toBe(false);
+      expect(reportRes.code).toBe('role_not_allowed');
+      // La sesión NO debe cerrarse porque /api/me/access-status sigue devolviendo 200
+      expect(ctx.advisor).not.toBeNull();
+      expect(ctx.canSendReports).toBe(false);
+    });
+
+    it('desambigua 404 en POST /api/app-reports: si /api/me/access-status también devuelve 404 cierra sesión', async () => {
+      let revokeSession = false;
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'revoked-token',
+              name: 'Asesor Revocado',
+              redirect: '/advisor/home',
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            headers: new Map([['content-type', 'text/plain']]),
+            text: () => Promise.resolve('Not Found'),
+          });
+        }
+        if (url.includes('/api/me/access-status')) {
+          if (revokeSession) {
+            return Promise.resolve({
+              ok: false,
+              status: 404,
+              headers: new Map([['content-type', 'text/plain']]),
+              text: () => Promise.resolve('Not Found'),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ access_expires_at: null }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ profiles: [], status: 'success' }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('asesor@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      revokeSession = true;
+      let reportRes: any;
+      await act(async () => {
+        reportRes = await ctx.sendAppReport('Prueba sesión revocada');
+      });
+
+      expect(reportRes.ok).toBe(false);
+      expect(reportRes.code).toBe('session_expired');
+      expect(ctx.advisor).toBeNull();
+    });
+
+    it('bloquea envío offline y simula correctamente en DEV-MODE sin llamadas de red', async () => {
+      const fetchSpy = jest.fn();
+      global.fetch = fetchSpy as jest.Mock;
+
+      await act(async () => {
+        await ctx.bypassLoginForDev('asesor');
+      });
+
+      let devRes: any;
+      await act(async () => {
+        devRes = await ctx.sendAppReport('Comentario dev');
+      });
+      expect(devRes.ok).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Sesión real en modo offline
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ token: 'real-tok', name: 'Asesor', redirect: '/advisor/home' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.logout();
+        await ctx.login('asesor@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      await act(async () => {
+        ctx.toggleOnlineSimulation(); // Pasar a offline
+      });
+
+      const callsBefore = (global.fetch as jest.Mock).mock.calls.length;
+      let offlineRes: any;
+      await act(async () => {
+        offlineRes = await ctx.sendAppReport('Sin red');
+      });
+      expect(offlineRes.ok).toBe(false);
+      expect(offlineRes.code).toBe('offline');
+      expect((global.fetch as jest.Mock).mock.calls.length).toBe(callsBefore);
+    });
+
+    it('permite enviar reportes a los 5 roles documentados (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training)', async () => {
+      const roles = [
+        { email: 'sa@vigvita.com', redirect: '/admin/dashboard', is_leader: true, training: false },
+        { email: 'tl@vigvita.com', redirect: '/teamleader/home', is_leader: true, training: false },
+        { email: 'adv@vigvita.com', redirect: '/advisor/home', is_leader: false, training: false },
+        { email: 'tr@vigvita.com', redirect: '/trainee/calendar', is_leader: false, training: true },
+        { email: 'cap@vigvita.com', redirect: '/training/home', is_leader: false, training: true },
+      ];
+
+      for (const roleCfg of roles) {
+        let reportCount = 0;
+        global.fetch = jest.fn((url: string) => {
+          if (url.includes('/api/login')) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () => Promise.resolve({
+                token: `tok-${roleCfg.email}`,
+                name: roleCfg.email,
+                redirect: roleCfg.redirect,
+                is_leader: roleCfg.is_leader,
+                training: roleCfg.training,
+              }),
+            });
+          }
+          if (url.includes('/api/app-reports')) {
+            reportCount++;
+            return Promise.resolve({
+              ok: true,
+              status: 201,
+              headers: new Map([['content-type', 'application/json']]),
+              text: () => Promise.resolve(JSON.stringify({ status: 'success' })),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ access_expires_at: null, profiles: [], advisors: [], status: 'success' }),
+          });
+        }) as jest.Mock;
+
+        await act(async () => {
+          await ctx.login(roleCfg.email, 'pass');
+        });
+        await act(async () => { jest.runAllTimers(); });
+
+        expect(ctx.canSendReports).toBe(true);
+        let res: any;
+        await act(async () => {
+          res = await ctx.sendAppReport(`Prueba ${roleCfg.email}`);
+        });
+        expect(res.ok).toBe(true);
+        expect(reportCount).toBe(1);
+
+        await act(async () => {
+          await ctx.logout();
+        });
+      }
+    });
+
+    it('si /api/me/access-status sufre fallo transitorio (500/red) al desambiguar 404, NO cierra sesión ni deshabilita canSendReports', async () => {
+      let failAccessStatus = false;
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({
+              token: 'adv-token-transient',
+              name: 'Asesor Activo',
+              redirect: '/advisor/home',
+            }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            headers: new Map([['content-type', 'text/plain']]),
+            text: () => Promise.resolve('Not Found'),
+          });
+        }
+        if (url.includes('/api/me/access-status')) {
+          if (failAccessStatus) {
+            return Promise.resolve({
+              ok: false,
+              status: 500,
+              headers: new Map([['content-type', 'text/plain']]),
+              text: () => Promise.resolve('Internal server error'),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ access_expires_at: null }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('asesor@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      failAccessStatus = true;
+      let res: any;
+      await act(async () => {
+        res = await ctx.sendAppReport('Reporte con blip 500');
+      });
+
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe('network_error');
+      // Debe mantener sesión activa Y mantener habilitado canSendReports para reintentar
+      expect(ctx.advisor).not.toBeNull();
+      expect(ctx.canSendReports).toBe(true);
+    });
+
+    it('impide envíos concurrentes locales (lock anti doble-clic) sin disparar un segundo POST', async () => {
+      let resolveReportFetch!: (value: any) => void;
+      let postCount = 0;
+
+      global.fetch = jest.fn((url: string) => {
+        if (url.includes('/api/login')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ token: 'lock-token', name: 'Asesor', redirect: '/advisor/home' }),
+          });
+        }
+        if (url.includes('/api/app-reports')) {
+          postCount++;
+          return new Promise((resolve) => {
+            resolveReportFetch = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ access_expires_at: null, profiles: [] }),
+        });
+      }) as jest.Mock;
+
+      await act(async () => {
+        await ctx.login('asesor@vigvita.com', 'pass');
+      });
+      await act(async () => { jest.runAllTimers(); });
+
+      let firstPromise!: Promise<any>;
+      let secondRes: any;
+      await act(async () => {
+        firstPromise = ctx.sendAppReport('Primer reporte');
+        // Esperar un tick para que el primer envío adquiera el lock y entre a fetch
+        await Promise.resolve();
+        secondRes = await ctx.sendAppReport('Segundo reporte simultáneo');
+      });
+
+      expect(secondRes.ok).toBe(false);
+      expect(secondRes.code).toBe('in_progress');
+      expect(postCount).toBe(1);
+
+      await act(async () => {
+        resolveReportFetch({
+          ok: true,
+          status: 201,
+          headers: new Map([['content-type', 'application/json']]),
+          text: () => Promise.resolve(JSON.stringify({ status: 'success' })),
+        });
+        const firstRes = await firstPromise;
+        expect(firstRes.ok).toBe(true);
+      });
+    });
   });
 });

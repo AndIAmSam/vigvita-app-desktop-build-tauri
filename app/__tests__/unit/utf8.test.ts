@@ -4,6 +4,9 @@
 import {
   getUtf8ByteLength,
   truncateToUtf8Bytes,
+  truncateTailToUtf8Bytes,
+  truncateToChars,
+  generateUuidV4,
   isValidUuid,
   parseIntSafe,
   parseFloatSafe,
@@ -70,6 +73,60 @@ describe('UTF-8 & Schema Coercion Utilities (API Desktop v16)', () => {
       expect(truncateToUtf8Bytes('Hola', 0)).toBe('');
       expect(truncateToUtf8Bytes('Hola', -5)).toBe('');
       expect(truncateToUtf8Bytes('', 100)).toBe('');
+    });
+  });
+
+  describe('truncateTailToUtf8Bytes (API v18 — parte más reciente)', () => {
+    it('no modifica cadenas que ya caben en maxBytes', () => {
+      const log = 'Linea 1\nLinea 2\nLinea 3';
+      expect(truncateTailToUtf8Bytes(log, 100)).toBe(log);
+    });
+
+    it('conserva la parte más reciente (cola) alineada a salto de línea', () => {
+      const log = 'ANTIGUA-0001\nMEDIA-0002\nRECIENTE-0003';
+      const tail = truncateTailToUtf8Bytes(log, 25, true);
+      expect(tail).toContain('RECIENTE-0003');
+      expect(tail).not.toContain('ANTIGUA-0001');
+      expect(getUtf8ByteLength(tail)).toBeLessThanOrEqual(25);
+    });
+
+    it('no parte caracteres multibyte ni emojis (surrogate pairs) al recortar por el inicio', () => {
+      const log = '🚀🎉ñáéíóú_evento_reciente';
+      const tail = truncateTailToUtf8Bytes(log, 20, false);
+      expect(tail).toContain('evento_reciente');
+      expect(tail).not.toContain('\uFFFD');
+      expect(getUtf8ByteLength(tail)).toBeLessThanOrEqual(20);
+    });
+
+    it('conserva contenido aunque sea una sola línea sin saltos', () => {
+      const singleLine = 'A'.repeat(50) + 'FINAL';
+      const tail = truncateTailToUtf8Bytes(singleLine, 10, true);
+      expect(tail).toBe('AAAAA' + 'FINAL');
+      expect(getUtf8ByteLength(tail)).toBe(10);
+    });
+
+    it('maneja límites <= 0 y cadenas vacías', () => {
+      expect(truncateTailToUtf8Bytes('abc', 0)).toBe('');
+      expect(truncateTailToUtf8Bytes('abc', -10)).toBe('');
+      expect(truncateTailToUtf8Bytes('', 50)).toBe('');
+    });
+  });
+
+  describe('truncateToChars y generateUuidV4 (API v18)', () => {
+    it('truncateToChars respeta caracteres Unicode completos sin romper emojis', () => {
+      expect(truncateToChars('Windows 11', 50)).toBe('Windows 11');
+      expect(truncateToChars('a'.repeat(120), 100)).toHaveLength(100);
+      expect(truncateToChars('Hola 🚀🎉', 6)).toBe('Hola 🚀');
+      expect(truncateToChars('abc', 0)).toBe('');
+    });
+
+    it('generateUuidV4 genera UUIDs v4 RFC 4122 válidos y únicos', () => {
+      const u1 = generateUuidV4();
+      const u2 = generateUuidV4();
+      expect(isValidUuid(u1)).toBe(true);
+      expect(isValidUuid(u2)).toBe(true);
+      expect(u1).not.toBe(u2);
+      expect(u1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     });
   });
 

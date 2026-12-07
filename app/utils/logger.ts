@@ -14,9 +14,23 @@ export interface LogEntry {
 const STORAGE_KEY = 'vigadn_app_logs';
 const MAX_LOGS = 1000; // Mantenemos los últimos 1000 eventos para no llenar la memoria
 
+/**
+ * Redacta credenciales sensibles (tokens Bearer JWT u opacos, contraseñas y campos token)
+ * de cualquier texto de diagnóstico antes de almacenarlo o enviarlo al servidor.
+ */
+export const sanitizeDiagnosticText = (text: string): string => {
+  if (!text) return "";
+  return text
+    .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, 'Bearer [REDACTED]')
+    .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
+    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"');
+};
+
 class LoggerService {
   private logs: LogEntry[] = [];
   private isInitialized = false;
+  private initPromise: Promise<void> | null = null;
+  private clearGeneration = 0;
 
   constructor() {
     this.init();
@@ -24,21 +38,37 @@ class LoggerService {
 
   private async init() {
     if (this.isInitialized) return;
-    try {
-      let storedLogs: string | null = null;
-      if (Platform.OS === 'web') {
-        storedLogs = await localforage.getItem<string>(STORAGE_KEY);
-      } else {
-        storedLogs = await AsyncStorage.getItem(STORAGE_KEY);
+    if (this.initPromise) return this.initPromise;
+
+    const genAtStart = this.clearGeneration;
+    this.initPromise = (async () => {
+      try {
+        let storedLogs: string | null = null;
+        if (Platform.OS === 'web') {
+          storedLogs = await localforage.getItem<string>(STORAGE_KEY);
+        } else {
+          storedLogs = await AsyncStorage.getItem(STORAGE_KEY);
+        }
+
+        if (storedLogs && genAtStart === this.clearGeneration) {
+          const parsedStored = JSON.parse(storedLogs);
+          if (Array.isArray(parsedStored)) {
+            // Conservar eventos tempranos registrados antes de terminar init()
+            this.logs = [...this.logs, ...parsedStored].slice(0, MAX_LOGS);
+          }
+        }
+      } catch (error) {
+        console.warn('No se pudieron cargar los logs previos', error);
+      } finally {
+        this.isInitialized = true;
+        this.initPromise = null;
+        if (this.logs.length > 0 && genAtStart === this.clearGeneration) {
+          this.persistLogs().catch(() => {});
+        }
       }
-      
-      if (storedLogs) {
-        this.logs = JSON.parse(storedLogs);
-      }
-      this.isInitialized = true;
-    } catch (error) {
-      console.warn('No se pudieron cargar los logs previos', error);
-    }
+    })();
+
+    return this.initPromise;
   }
 
   private async persistLogs() {
@@ -86,13 +116,15 @@ class LoggerService {
     try {
       // Si es un error puro, extraer stack
       if (details instanceof Error) {
-        return { name: details.name, message: details.message, stack: details.stack };
+        return {
+          name: details.name,
+          message: sanitizeDiagnosticText(details.message),
+          stack: details.stack ? sanitizeDiagnosticText(details.stack) : undefined,
+        };
       }
       // Sanitizar contraseñas, tokens y otros objetos grandes en forma de cadena json
-      const str = typeof details === 'string' ? details : JSON.stringify(details);
-      // Ocultar strings que parezcan JWT o tokens
-      const sanitized = str.replace(/Bearer\s+[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*/gi, 'Bearer [REDACTED]')
-                           .replace(/"password"\s*:\s*"[^"]+"/gi, '"password":"[REDACTED]"');
+      const str = typeof details === 'string' ? JSON.stringify(details) : JSON.stringify(details);
+      const sanitized = sanitizeDiagnosticText(str);
       return JSON.parse(sanitized);
     } catch {
       return "[Unserializable object]";
@@ -127,6 +159,7 @@ class LoggerService {
   }
 
   public async clearLogs() {
+    this.clearGeneration++;
     this.logs = [];
     if (Platform.OS === 'web') {
       await localforage.removeItem(STORAGE_KEY);

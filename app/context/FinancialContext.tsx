@@ -27,6 +27,16 @@ import {
   SAFE_BATCH_BODY_BYTES,
   MAX_REQUEST_BODY_BYTES,
 } from "../utils/apiClient";
+import {
+  getOrCreateDeviceId,
+  getLoginDevicePayload,
+  getAppReportDeviceMetadata,
+} from "../utils/deviceInfo";
+import {
+  buildAppReportPayload,
+  sendAppReportRequest,
+  AppReportResult,
+} from "../utils/appReports";
 
 const storage = {
   getItem: async <T = string>(key: string): Promise<T | null> => {
@@ -65,7 +75,34 @@ export interface Advisor {
   training?: boolean;
   isLider?: boolean;
   isAdmin?: boolean;
+  redirect?: string;
+  canSendReports?: boolean;
 }
+
+// Prefijos de redirección correspondientes a roles exclusivos de panel web
+// que NO están entre los 5 roles habilitados en POST /api/app-reports (API Desktop v18).
+const DISALLOWED_APP_REPORT_REDIRECT_PREFIXES = [
+  "/sysadmin",
+  "/hr",
+  "/human-resources",
+  "/operations",
+  "/billing",
+  "/bi",
+  "/business-intelligence",
+];
+
+const isRedirectAllowedForAppReports = (
+  redirectPath: string,
+  isTrainingUser: boolean,
+  isLeaderUser: boolean
+): boolean => {
+  // SuperAdmin, TeamLeader, Advisor_Trainee y Training siempre están autorizados en v18
+  if (isTrainingUser || isLeaderUser) return true;
+  if (!redirectPath) return true;
+  return !DISALLOWED_APP_REPORT_REDIRECT_PREFIXES.some(
+    (prefix) => redirectPath === prefix || redirectPath.startsWith(`${prefix}/`)
+  );
+};
 
 export interface Dependiente {
   id: string;
@@ -246,6 +283,11 @@ interface FinancialData {
   isAuthenticated: boolean;
   bypassLoginForDev: (role?: 'lider' | 'admin' | 'asesor' | 'training') => Promise<void>;
   accessExpiresAt: string | null;
+
+  // Reportes diagnósticos al administrador (API Desktop v18: POST /api/app-reports)
+  canSendReports: boolean;
+  isSendingReport: boolean;
+  sendAppReport: (comment?: string) => Promise<AppReportResult>;
 
   // NUEVO: Líder / SuperAdmin
   isLider: boolean;
@@ -494,6 +536,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   const advisorsDirectoryRef = useRef<Record<string, string>>({});
   const adnAdvisorMapRef = useRef<Record<string, { id: string; nombre: string }>>({});
   const accessExpiresAtRef = useRef<string | null>(null);
+  const [isSendingReport, setIsSendingReport] = useState(false);
+  const isSendingReportRef = useRef(false);
 
   const normalizeAdvisorName = (s?: string): string =>
     (s || "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -2389,6 +2433,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     const init = async () => {
       try {
+        // 0. API Desktop v18: generar/persistir UUID de instalación una sola vez al primer arranque
+        await getOrCreateDeviceId().catch(() => {});
+
         // 1. Cargar Sesión
         const storedSession = await storage.getItem<string>("advisor_session");
 
@@ -2561,19 +2608,30 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     });
   }, [equipoLider]);
 
-  // LOGIN (INTEGRADO CON BACKEND — API Desktop v17)
+  // LOGIN (INTEGRADO CON BACKEND — API Desktop v18)
   const login = async (
     email: string,
     pass: string,
   ): Promise<{ success: boolean; error?: string }> => {
     try {
-      // ?api=true inyecta training e is_leader en la respuesta
+      // API Desktop v18: ?api=true inyecta training/is_leader y habilita el registro de
+      // los 4 campos de dispositivo (device_id, device_name, os, app_version).
+      const devicePayload = await getLoginDevicePayload();
+      const loginBody: Record<string, string> = {
+        email,
+        password: pass,
+      };
+      if (devicePayload.device_id) loginBody.device_id = devicePayload.device_id;
+      if (devicePayload.device_name) loginBody.device_name = devicePayload.device_name;
+      if (devicePayload.os) loginBody.os = devicePayload.os;
+      if (devicePayload.app_version) loginBody.app_version = devicePayload.app_version;
+
       const response = await apiFetch("/api/login?api=true", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ email, password: pass }),
+        body: JSON.stringify(loginBody),
       });
 
       if (response.ok) {
@@ -2581,11 +2639,12 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
         Logger.info(`Login exitoso`, { email });
 
-        // API Desktop v17:
+        // API Desktop v18:
         // - SuperAdmin: redirect `/admin/dashboard` (is_leader: true)
         // - TeamLeader: redirect `/teamleader/home` (is_leader: true)
         // - Advisor_Trainee: redirect `/trainee/calendar` (training: true)
         // - Training: redirect `/training/home` (training: true)
+        // - Advisor: redirect estándar (ni training ni is_leader)
         const redirectPath =
           typeof data.redirect === "string" ? data.redirect.trim().toLowerCase() : "";
         const isTrainingUser = data.training === true;
@@ -2593,6 +2652,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         const isAdminUser =
           isLeaderUser &&
           (redirectPath === "/admin" || redirectPath.startsWith("/admin/"));
+        const canSendReportsFlag = isRedirectAllowedForAppReports(
+          redirectPath,
+          isTrainingUser,
+          isLeaderUser
+        );
 
         const user: Advisor = {
           id: "ADV-" + Math.floor(Math.random() * 1000),
@@ -2602,6 +2666,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           training: isTrainingUser,
           isLider: isLeaderUser,
           isAdmin: isAdminUser,
+          redirect: redirectPath || undefined,
+          canSendReports: canSendReportsFlag,
         };
 
         const sessionData = {
@@ -2661,6 +2727,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       training: role === 'training',
       isLider: role === 'lider' || role === 'admin',
       isAdmin: role === 'admin',
+      canSendReports: true,
     };
 
     const sessionData = {
@@ -3779,6 +3846,185 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
+  // API Desktop v18: Envío de reporte técnico a POST /api/app-reports.
+  // Disponible para los 5 roles (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training).
+  const sendAppReport = async (comment?: string): Promise<AppReportResult> => {
+    const activeAdvisor = advisorRef.current || advisor;
+    if (!activeAdvisor?.token) {
+      return {
+        ok: false,
+        code: "session_expired",
+        userMessage: "No hay una sesión activa. Inicia sesión nuevamente.",
+      };
+    }
+
+    if (activeAdvisor.canSendReports === false) {
+      return {
+        ok: false,
+        code: "role_not_allowed",
+        userMessage: "Tu cuenta no tiene permisos para enviar reportes técnicos.",
+      };
+    }
+
+    if (isSendingReportRef.current) {
+      return {
+        ok: false,
+        code: "in_progress",
+        userMessage:
+          "Ya se está enviando un reporte en este momento. Espera a que termine antes de enviar otro.",
+      };
+    }
+
+    if (activeAdvisor.id === "DEV-MODE") {
+      Logger.info("Envío de reporte simulado en DEV-MODE");
+      return {
+        ok: true,
+        status: 201,
+        userMessage: "Modo DEV: reporte técnico simulado correctamente (no enviado al servidor).",
+      };
+    }
+
+    if (!isOnline) {
+      return {
+        ok: false,
+        code: "offline",
+        userMessage: "Necesitas conexión a internet para enviar un reporte técnico.",
+      };
+    }
+
+    isSendingReportRef.current = true;
+    setIsSendingReport(true);
+
+    try {
+      const [rawLogs, deviceMeta] = await Promise.all([
+        Logger.getLogsFormatted().catch(() => ""),
+        getAppReportDeviceMetadata(),
+      ]);
+
+      const pendingClientsCount = listaClientesRef.current.filter(
+        (c) => !c.sincronizado
+      ).length;
+
+      const built = buildAppReportPayload({
+        appVersion: deviceMeta.app_version,
+        os: deviceMeta.os,
+        comment,
+        rawLogs,
+        diagnosticContext: {
+          deviceId: deviceMeta.device_id,
+          isOnline,
+          syncStatus,
+          pendingClientsCount,
+          training: Boolean(activeAdvisor.training),
+          isLeader: Boolean(activeAdvisor.isLider),
+          isAdmin: Boolean(activeAdvisor.isAdmin),
+        },
+      });
+
+      const result = await sendAppReportRequest(activeAdvisor.token, built.bodyString);
+
+      // En API v18, 404 en /api/app-reports significa token inválido O rol no autorizado.
+      // Desambiguamos directamente contra GET /api/me/access-status para distinguir:
+      // - 404/401/403 -> sesión definitivamente expirada/revocada (cerrar sesión)
+      // - 200 -> sesión definitivamente válida, por lo tanto el rol no tiene permiso (ocultar acción sin logout)
+      // - 429/5xx/error de red -> inconcluso (no cerrar sesión NI ocultar permanentemente la acción)
+      if (!result.ok && result.code === "auth_or_role_denied") {
+        let accessStatusCode: number | null = null;
+        try {
+          const checkRes = await apiFetch(
+            "/api/me/access-status",
+            {
+              method: "GET",
+              headers: { Authorization: `Bearer ${activeAdvisor.token}` },
+            },
+            { maxRetries: 1 }
+          );
+          accessStatusCode = checkRes.status;
+        } catch {
+          accessStatusCode = null;
+        }
+
+        if (accessStatusCode === 404 || accessStatusCode === 401 || accessStatusCode === 403) {
+          Logger.warn("POST /api/app-reports devolvió 404 y /api/me/access-status confirmó sesión revocada", {
+            accessStatusCode,
+          });
+          if (advisorRef.current?.token === activeAdvisor.token) {
+            Alert.alert(
+              "Error de Autenticación",
+              `El servidor denegó tu sesión (Código: ${accessStatusCode}). Saliendo...`
+            );
+            await logout();
+          }
+          return {
+            ok: false,
+            code: "session_expired",
+            status: result.status,
+            userMessage: "Tu sesión ha expirado o fue revocada. Inicia sesión nuevamente.",
+          };
+        }
+
+        if (accessStatusCode === 200) {
+          // Sesión definitivamente vigente: el 404 provino del permiso de rol en /api/app-reports
+          if (advisorRef.current?.token === activeAdvisor.token) {
+            const updatedUser: Advisor = { ...activeAdvisor, canSendReports: false };
+            advisorRef.current = updatedUser;
+            setAdvisor(updatedUser);
+            try {
+              const sessionStr = await storage.getItem<string>("advisor_session");
+              if (sessionStr) {
+                const parsed = JSON.parse(sessionStr);
+                const nextSession = parsed.user
+                  ? { ...parsed, user: updatedUser }
+                  : { user: updatedUser, loginTime: Date.now(), sessionVersion: APP_SESSION_VERSION };
+                await storage.setItem("advisor_session", JSON.stringify(nextSession));
+              }
+            } catch {
+              // Ignorar error puramente de persistencia
+            }
+          }
+
+          Logger.warn("POST /api/app-reports devolvió 404 con sesión válida (200 en access-status; rol no autorizado)");
+          return {
+            ok: false,
+            code: "role_not_allowed",
+            status: result.status,
+            userMessage: "Tu cuenta no tiene permisos para enviar reportes técnicos.",
+          };
+        }
+
+        // Fallo transitorio (429/5xx/red) al desambiguar: no cerrar sesión ni bloquear la UI
+        Logger.warn("No se pudo desambiguar 404 de /api/app-reports por fallo transitorio en access-status", {
+          accessStatusCode,
+        });
+        return {
+          ok: false,
+          code: accessStatusCode === 429 ? "rate_limited" : "network_error",
+          status: accessStatusCode ?? result.status,
+          userMessage:
+            "No se pudo verificar el estado de tu sesión tras el rechazo del servidor. Intenta de nuevo en unos momentos.",
+        };
+      }
+
+      if (result.ok) {
+        Logger.info("Reporte técnico enviado correctamente a POST /api/app-reports", {
+          logBytes: built.logBytes,
+          bodyBytes: built.bodyBytes,
+          wasTruncated: built.wasTruncated,
+        });
+      } else {
+        Logger.warn("Error al enviar reporte técnico a POST /api/app-reports", {
+          code: result.code,
+          status: result.status,
+        });
+      }
+
+      return result;
+    } finally {
+      isSendingReportRef.current = false;
+      setIsSendingReport(false);
+    }
+  };
+
   return (
     <FinancialContext.Provider
       value={{
@@ -3790,6 +4036,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         isAuthenticated: !!advisor,
         bypassLoginForDev,
         accessExpiresAt,
+        canSendReports: Boolean(advisor && advisor.canSendReports !== false),
+        isSendingReport,
+        sendAppReport,
         userName,
         setUserName: saveVendorName,
         nombreCliente,
