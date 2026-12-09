@@ -1,6 +1,6 @@
 /**
  * Servicio de construcción y envío de reportes técnicos para `POST /api/app-reports`
- * (VigADN Desktop API v19).
+ * (VigADN Desktop API v20).
  *
  * Garantías de cumplimiento estricto v19:
  * - Allowlist exacto de propiedades JSON (`app_version`, `os`, `log` y opcionalmente `comment`).
@@ -108,7 +108,9 @@ const safeSanitize = (text: string): string => {
     .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
     .replace(/\\"token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"token\\":\\"[REDACTED]\\"')
     .replace(/"device_token"\s*:\s*"[^"]*"/gi, '"device_token":"[REDACTED]"')
-    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"');
+    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"')
+    .replace(/"offline_lease"\s*:\s*"[^"]*"/gi, '"offline_lease":"[REDACTED]"')
+    .replace(/\\"offline_lease\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"offline_lease\\":\\"[REDACTED]\\"');
 };
 
 const buildDiagnosticHeader = (

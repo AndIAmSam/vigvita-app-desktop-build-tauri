@@ -70,7 +70,7 @@ describe('Auth — Login, Logout, Session Management', () => {
     expect(sessionCalls.length).toBeGreaterThan(0);
     const savedSession = JSON.parse(sessionCalls[sessionCalls.length - 1][1]);
     expect(savedSession.user.token).toBe('real-token-123');
-    expect(savedSession.sessionVersion).toBe(2);
+    expect(savedSession.sessionVersion).toBe(3);
   });
 
   it('Login con credenciales inválidas (401) retorna error', async () => {
@@ -473,11 +473,11 @@ describe('Auth — Login, Logout, Session Management', () => {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
     }) as jest.Mock;
 
-    const oldTime = Date.now() - 86400000; // 1 day ago
+    const oldTime = Date.now() - 12 * 60 * 60 * 1000; // 12 hours ago (within 24h limit)
     const mockStorage = require('@react-native-async-storage/async-storage');
     mockStorage.getItem.mockImplementation(async (key: string) => {
       if (key === 'advisor_session') {
-        return JSON.stringify({ user: FIXTURES.ADVISOR, loginTime: oldTime, sessionVersion: 2 });
+        return JSON.stringify({ user: FIXTURES.ADVISOR, loginTime: oldTime, lastSeenAt: oldTime, sessionVersion: 3 });
       }
       return null;
     });
@@ -603,7 +603,7 @@ describe('Auth — Login, Logout, Session Management', () => {
     const mockStorage = require('@react-native-async-storage/async-storage');
     mockStorage.getItem.mockImplementation(async (key: string) => {
       if (key === 'advisor_session') {
-        return JSON.stringify({ user: FIXTURES.ADVISOR, loginTime: eightDaysAgo, sessionVersion: 2 });
+        return JSON.stringify({ user: FIXTURES.ADVISOR, loginTime: eightDaysAgo, lastSeenAt: eightDaysAgo, sessionVersion: 3 });
       }
       return null;
     });

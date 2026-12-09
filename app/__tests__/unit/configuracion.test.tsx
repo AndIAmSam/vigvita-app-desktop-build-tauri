@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
-import { Text, TextInput, TouchableOpacity } from 'react-native';
+import { Linking, Text, TextInput, TouchableOpacity } from 'react-native';
 
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
@@ -21,6 +21,9 @@ jest.mock('expo-router', () => ({
 }));
 
 const mockFinancialData: any = {
+  advisor: { id: 'ADV-1', nombre: 'Asesor Prueba', email: 'asesor@vigvita.com', token: 'tok', training: false },
+  listaClientes: [],
+  forceSync: jest.fn(async () => 'ok'),
   logout: jest.fn(async () => {}),
   showAlert: jest.fn(),
   isOnline: true,
@@ -38,7 +41,12 @@ jest.mock('../../context/FinancialContext', () => ({
 }));
 
 import ConfiguracionScreen from '../../app/(tabs)/10-configuracion';
-import { APP_VERSION, APP_RELEASE_NOTES } from '../../constants/AppInfo';
+import {
+  APP_VERSION,
+  APP_RELEASE_NOTES,
+  PRIVACY_POLICY_URL,
+  TERMS_AND_CONDITIONS_URL,
+} from '../../constants/AppInfo';
 
 const extractText = (node: any): string => {
   if (node === null || node === undefined) return '';
@@ -63,6 +71,10 @@ const findButtonByLabel = (root: any, label: string) =>
 describe('ConfiguracionScreen (API Desktop v19)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockFinancialData.advisor = { id: 'ADV-1', nombre: 'Asesor Prueba', email: 'asesor@vigvita.com', token: 'tok', training: false };
+    mockFinancialData.listaClientes = [];
+    mockFinancialData.forceSync = jest.fn(async () => 'ok');
+    mockFinancialData.logout = jest.fn(async () => {});
     mockFinancialData.isOnline = true;
     mockFinancialData.canSendReports = true;
     mockFinancialData.isSendingReport = false;
@@ -264,6 +276,63 @@ describe('ConfiguracionScreen (API Desktop v19)', () => {
       }
     }
 
+    root.unmount();
+  });
+
+  it('advierte sobre prospectos sin sincronizar al cerrar sesión y permite "Sincronizar y Salir" si hay conexión', async () => {
+    mockFinancialData.listaClientes = [
+      { id: 'p1', nombre: 'Pendiente 1', sincronizado: false },
+      { id: 'p2', nombre: 'Sincronizado 1', sincronizado: true },
+    ];
+
+    let root: any;
+    act(() => {
+      root = renderer.create(<ConfiguracionScreen />);
+    });
+
+    const logoutOption = findButtonByLabel(root, 'Cerrar Sesión');
+    act(() => {
+      logoutOption.props.onPress();
+    });
+
+    const modalText = extractText(root.toJSON());
+    expect(modalText).toContain('Tienes 1 prospecto(s) sin sincronizar');
+    const syncAndExitBtn = findButtonByLabel(root, 'Sincronizar y Salir');
+    expect(syncAndExitBtn).toBeDefined();
+
+    await act(async () => {
+      await syncAndExitBtn.props.onPress();
+    });
+
+    expect(mockFinancialData.forceSync).toHaveBeenCalledTimes(1);
+    expect(mockFinancialData.logout).toHaveBeenCalledWith('manual');
+    expect(mockReplace).toHaveBeenCalledWith('/');
+    root.unmount();
+  });
+
+  it('muestra de forma permanente Aviso de Privacidad y Términos y Condiciones y los abre en el navegador externo', async () => {
+    const openUrlSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true as any);
+    mockFinancialData.canSendReports = false;
+
+    let root: any;
+    act(() => {
+      root = renderer.create(<ConfiguracionScreen />);
+    });
+
+    const privacyBtn = findButtonByLabel(root, 'Aviso de Privacidad');
+    const termsBtn = findButtonByLabel(root, 'Términos y Condiciones');
+    expect(privacyBtn).toBeDefined();
+    expect(termsBtn).toBeDefined();
+
+    await act(async () => {
+      await privacyBtn.props.onPress();
+      await termsBtn.props.onPress();
+    });
+
+    expect(openUrlSpy).toHaveBeenCalledWith(PRIVACY_POLICY_URL);
+    expect(openUrlSpy).toHaveBeenCalledWith(TERMS_AND_CONDITIONS_URL);
+
+    openUrlSpy.mockRestore();
     root.unmount();
   });
 });

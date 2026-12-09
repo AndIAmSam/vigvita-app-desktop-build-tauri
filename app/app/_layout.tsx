@@ -12,7 +12,7 @@ import { Platform } from 'react-native';
 import { Logger } from '../utils/logger';
 import { FinancialProvider } from '../context/FinancialContext';
 
-// --- INTERCEPTOR GLOBAL DE CRASHES ---
+// --- INTERCEPTOR GLOBAL DE CRASHES Y HARDENING WEB/DESKTOP ---
 if (Platform.OS === 'web') {
   if (typeof window !== 'undefined') {
     window.onerror = function (message, source, lineno, colno, error) {
@@ -22,6 +22,35 @@ if (Platform.OS === 'web') {
     window.addEventListener('unhandledrejection', function (event) {
       Logger.error(`Unhandled Promise Rejection (Web): ${event.reason}`, { reason: event.reason });
     });
+
+    // En producción: bloquear menú contextual global (salvo en campos editables) y atajos de inspección
+    if (!__DEV__ && typeof document !== 'undefined') {
+      document.addEventListener('contextmenu', (e) => {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName?.toUpperCase();
+        const isEditable =
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          Boolean(target?.isContentEditable);
+        if (!isEditable) {
+          e.preventDefault();
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        const key = (e.key || '').toUpperCase();
+        const code = e.code || '';
+        const isInspectShortcut =
+          key === 'F12' ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey && (key === 'I' || key === 'J' || key === 'C')) ||
+          (e.metaKey && e.altKey && (code === 'KeyI' || code === 'KeyJ' || code === 'KeyC')) ||
+          ((e.ctrlKey || e.metaKey) && key === 'U');
+        if (isInspectShortcut) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      });
+    }
   }
 } else {
   // Manejador global para React Native (Mobile)
@@ -43,8 +72,7 @@ export {
 } from 'expo-router';
 
 export const unstable_settings = {
-  // Ensure that reloading on `/modal` keeps a back button present.
-  initialRouteName: '(tabs)',
+  initialRouteName: 'index',
 };
 
 // Prevent the splash screen from auto-hiding before asset loading is complete.
@@ -84,7 +112,6 @@ function RootLayoutNav() {
         <Stack>
           <Stack.Screen name="index" options={{ headerShown: false }} />
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-          <Stack.Screen name="modal" options={{ presentation: 'modal' }} />
         </Stack>
       </ThemeProvider>
     </FinancialProvider>

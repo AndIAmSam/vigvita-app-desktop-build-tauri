@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Tabs, usePathname, useRouter, useRootNavigationState } from 'expo-router';
-import { View, StyleSheet, useWindowDimensions, TouchableOpacity, Animated, Text, Image, AppState, Alert, KeyboardAvoidingView, Keyboard, Platform } from 'react-native';
+import { View, StyleSheet, useWindowDimensions, TouchableOpacity, Animated, Text, Image, Alert, Keyboard, Platform } from 'react-native';
 import { FontAwesome } from '@expo/vector-icons';
 import { useFinancialData } from '../../context/FinancialContext';
 
@@ -70,7 +70,7 @@ function CustomTabBar({ state, descriptors, navigation }: any) {
   const isWarningActive = accessExpiresAt && (new Date(accessExpiresAt).getTime() - Date.now() > 0);
 
   // Filtramos las rutas ocultas
-  const visibleRoutes = state.routes.filter((r: any) => !['_sitemap', '+not-found', '9-notas', '8-tablero', '8-tablero-old', '10-configuracion'].includes(r.name));
+  const visibleRoutes = state.routes.filter((r: any) => !['_sitemap', '+not-found', '9-notas', '8-tablero', '10-configuracion'].includes(r.name));
 
   const totalTabs = visibleRoutes.length;
 
@@ -228,60 +228,52 @@ const AccessWarningBanner = ({ expiresAt }: { expiresAt: string | null }) => {
 
 // --- EXPORTACIÓN PRINCIPAL ---
 export default function TabLayout() {
-  const { isInitialized, lastSyncTime, syncStatus, isOnline, advisor, validateSession, logout, accessExpiresAt } = useFinancialData();
+  const { isInitialized, lastSyncTime, syncStatus, isOnline, advisor, validateSession, accessExpiresAt } = useFinancialData();
   const pathname = usePathname();
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
   const showAdvisorBadge = advisor?.nombre && !pathname.includes('8-tablero-demo');
+  const isWarningActive = Boolean(accessExpiresAt && new Date(accessExpiresAt).getTime() - Date.now() > 0);
 
-  // --- GUARDIÁN DE SESIÓN ACTIVO ---
-  // Se dispara al montar, periódicamente cada 5 minutos, y al volver a la app.
+  // --- GUARDIA DE SESIÓN Y REDIRECCIÓN ---
+  // El polling periódico (5 min) y eventos de foco/AppState corren de forma unificada en FinancialContext.
   useEffect(() => {
-    // Si el enrutador de Expo no ha terminado de montar la aplicación, o si localforage sigue leyendo la memoria, abortamos.
-    // Esto evita: "Attempted to navigate before mounting the Root Layout component"
     if (!rootNavigationState?.key || !isInitialized) return;
 
-    // Si ya no hay usuario (ej. acaba de ser expulsado), lo enviamos al index PERO ABORTAMOS AQUÍ MISMO.
-    // No registramos ningún cronómetro setInterval ni nada, porque ya está desconectado.
     if (!advisor) {
       router.replace('/');
       return;
     }
 
     let mounted = true;
-    let intervalId: any;
-
-    const verifyAccess = async () => {
-      const isValid = await validateSession();
-      if (!isValid) {
+    validateSession({ forceNetwork: false }).then((isValid) => {
+      if (!isValid && mounted) {
         console.warn("🔒 SESIÓN DECLINADA: Expulsando usuario.");
-        if (mounted) router.replace('/');
-      }
-    };
-
-    // 1. Verificación inmediata al montar 
-    verifyAccess();
-
-    // 2. Verificación periódica (cada 5 minutos) por si el usuario se queda quieto
-    // Reducido a 300s para no asfixiar la conexión y evitar cierres abruptos por Rate Limit 429
-    intervalId = setInterval(() => {
-      verifyAccess();
-    }, 300000);
-
-    // 3. Verificación al traer la app del fondo (background -> active)
-    const subscription = AppState.addEventListener("change", (nextAppState) => {
-      if (nextAppState === "active") {
-        verifyAccess();
+        router.replace('/');
       }
     });
 
-    return () => { 
-      mounted = false; 
-      clearInterval(intervalId);
-      subscription.remove();
+    return () => {
+      mounted = false;
     };
   }, [advisor, rootNavigationState?.key, isInitialized]);
 
+  // --- ENFORCEMENT REAL DE RUTAS DURANTE PERIODO DE AVISO (accessExpiresAt) ---
+  useEffect(() => {
+    if (!rootNavigationState?.key || !isInitialized || !advisor || !isWarningActive) return;
+    const isAllowedDuringWarning =
+      pathname.includes('7-referidos') ||
+      pathname.includes('8-tablero-demo') ||
+      pathname.includes('10-configuracion');
+    if (!isAllowedDuringWarning) {
+      router.replace('/(tabs)/8-tablero-demo');
+    }
+  }, [isWarningActive, pathname, advisor, isInitialized, rootNavigationState?.key]);
+
+  // Seguridad: jamás montar ni renderizar pantallas privadas sin sesión autenticada válida
+  if (!isInitialized || !advisor) {
+    return null;
+  }
 
   return (
     <View style={{ flex: 1 }}>
@@ -307,8 +299,6 @@ export default function TabLayout() {
         <Tabs.Screen name="8-tablero-demo" />
 
         {/* Rutas ocultas del TabBar */}
-        <Tabs.Screen name="8-tablero" options={{ href: null }} />
-        <Tabs.Screen name="8-tablero-old" options={{ href: null }} />
         <Tabs.Screen name="9-notas" options={{ href: null }} />
         <Tabs.Screen name="10-configuracion" options={{ href: null }} />
       </Tabs>

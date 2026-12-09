@@ -178,6 +178,9 @@ describe('Per-Child Education Analysis Toggle', () => {
 
     try {
       root = await mountProvider('referidos');
+      await act(async () => {
+        await ctx.bypassLoginForDev('asesor');
+      });
 
       await act(async () => {
         ctx.setNombreCliente('Cliente PDF');

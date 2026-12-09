@@ -218,4 +218,37 @@ describe('Logger Service', () => {
       expect.stringContaining('Nuevo evento tras recuperación')
     );
   });
+
+  it('API v20 — sanitizeDiagnosticText redacta firmas/tokens en URLs temporales de descarga (AWS/R2/GCS/HTML/JSON) sin corromper parámetros normales', async () => {
+    const { sanitizeDiagnosticText } = jest.requireActual('../../utils/logger');
+    const raw =
+      'Redirect 302 (https://cdn.example.com/vigadn.msi?X-Amz-Credential=AKIASECRET&X-Amz-Signature=deadbeef999&X-Amz-Security-Token=sess123) ' +
+      'gcs https://storage.googleapis.com/b/f?X-Goog-Credential=gcscred&amp;X-Goog-Signature=gcssig456 ' +
+      'escaped https://panel.vigvita.com.mx/d?a=1\\u0026t=escapedTok789 ' +
+      'legacy https://panel.vigvita.com.mx/app/d/u.json?t=oldSecretToken ' +
+      'check https://panel.vigvita.com.mx/api/app-update?target=windows&arch=x86_64&bundle_type=nsis&current_version=1.3.17&api=true';
+
+    const clean = sanitizeDiagnosticText(raw);
+    expect(clean).not.toContain('AKIASECRET');
+    expect(clean).not.toContain('deadbeef999');
+    expect(clean).not.toContain('sess123');
+    expect(clean).not.toContain('gcscred');
+    expect(clean).not.toContain('gcssig456');
+    expect(clean).not.toContain('escapedTok789');
+    expect(clean).not.toContain('oldSecretToken');
+    expect(clean).toContain('(https://cdn.example.com/vigadn.msi?X-Amz-Credential=[REDACTED]&X-Amz-Signature=[REDACTED]&X-Amz-Security-Token=[REDACTED])');
+    expect(clean).toContain('X-Goog-Credential=[REDACTED]&amp;X-Goog-Signature=[REDACTED]');
+    expect(clean).toContain('\\u0026t=[REDACTED]');
+    expect(clean).toContain('?t=[REDACTED]');
+    // Parámetros legítimos de API v20 permanecen intactos (especialmente `target=`, que inicia con `t`)
+    expect(clean).toContain('target=windows&arch=x86_64&bundle_type=nsis&current_version=1.3.17&api=true');
+
+    // También debe sanitizar secretos presentes directamente en el `message` (no solo en `details`)
+    Logger.error('Fallo descargando https://cdn.example.com/app.msi?X-Amz-Signature=msgSecret999 con Bearer msgBearer888');
+    const formatted = await Logger.getLogsFormatted();
+    expect(formatted).not.toContain('msgSecret999');
+    expect(formatted).not.toContain('msgBearer888');
+    expect(formatted).toContain('X-Amz-Signature=[REDACTED]');
+    expect(formatted).toContain('Bearer [REDACTED]');
+  });
 });

@@ -1,6 +1,6 @@
 /**
  * Telemetría de dispositivo y almacenamiento secreto de `device_token` por cuenta
- * para VigADN Desktop API v19.
+ * para VigADN Desktop API v20.
  *
  * Responsabilidades:
  * - Guardar el `device_token` (64 caracteres hexadecimales) emitido por el servidor en
@@ -20,6 +20,7 @@ import localforage from "localforage";
 import Constants from "expo-constants";
 import { APP_VERSION } from "../constants/AppInfo";
 import { truncateToChars } from "./utf8";
+import { secureStorage } from "./secureBridge";
 
 export const DEVICE_TOKENS_STORAGE_KEY = "vigadn_device_tokens";
 export const LEGACY_DEVICE_ID_STORAGE_KEY = "vigadn_device_id";
@@ -28,6 +29,9 @@ export const MAX_OS_CHARS = 50;
 export const MAX_APP_VERSION_CHARS = 32;
 
 const DEVICE_TOKEN_REGEX = /^[0-9a-f]{64}$/i;
+// API Desktop v20: SemVer 2.0 estricto (MAJOR.MINOR.PATCH, -pre y +build opcionales, sin 'v' inicial, <= 32 chars)
+const SEMVER_V20_REGEX =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 const ANDROID_API_TO_VERSION: Record<number, string> = {
   36: "16",
@@ -90,9 +94,7 @@ export const isValidDeviceToken = (value: unknown): value is string => {
 
 const readDeviceTokensMap = async (): Promise<Record<string, string>> => {
   try {
-    const raw = isWebPlatform()
-      ? await localforage.getItem<string>(DEVICE_TOKENS_STORAGE_KEY)
-      : await AsyncStorage.getItem(DEVICE_TOKENS_STORAGE_KEY);
+    const raw = await secureStorage.getItem(DEVICE_TOKENS_STORAGE_KEY);
 
     if (typeof raw !== "string" || !raw.trim()) return {};
     const parsed = JSON.parse(raw);
@@ -116,11 +118,7 @@ const readDeviceTokensMap = async (): Promise<Record<string, string>> => {
 const writeDeviceTokensMap = async (map: Record<string, string>): Promise<void> => {
   try {
     const serialized = JSON.stringify(map);
-    if (isWebPlatform()) {
-      await localforage.setItem(DEVICE_TOKENS_STORAGE_KEY, serialized);
-    } else {
-      await AsyncStorage.setItem(DEVICE_TOKENS_STORAGE_KEY, serialized);
-    }
+    await secureStorage.setItem(DEVICE_TOKENS_STORAGE_KEY, serialized);
   } catch {
     // Nunca propagar error de escritura para no bloquear el login
   }
@@ -194,11 +192,22 @@ export const cleanupLegacyDeviceId = async (): Promise<void> => {
 };
 
 /**
- * Devuelve la versión normalizada de la aplicación (máx. 32 caracteres, nunca vacía).
+ * Valida que una cadena cumpla el formato de versión exigido por API Desktop v20
+ * (`MAJOR.MINOR.PATCH` con pre-release/build opcionales, sin `'v'` inicial y hasta 32 caracteres).
+ */
+export const isValidSemverVersion = (value: unknown): value is string => {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_APP_VERSION_CHARS && SEMVER_V20_REGEX.test(trimmed);
+};
+
+/**
+ * Devuelve la versión normalizada de la aplicación (sin `'v'` inicial, máx. 32 caracteres, nunca vacía).
  */
 export const getAppVersion = (): string => {
-  const cleaned = truncateToChars(String(APP_VERSION || "").trim(), MAX_APP_VERSION_CHARS);
-  return cleaned || "1.3.16";
+  const withoutLeadingV = String(APP_VERSION || "").trim().replace(/^v(?=\d)/i, "");
+  const cleaned = truncateToChars(withoutLeadingV, MAX_APP_VERSION_CHARS);
+  return cleaned || "1.3.17";
 };
 
 const formatCleanVersion = (raw: string): string => {

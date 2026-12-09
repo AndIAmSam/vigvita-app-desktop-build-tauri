@@ -1,0 +1,912 @@
+# =============================================================================
+# VigADN Desktop App API
+# -----------------------------------------------------------------------------
+# Endpoints consumed by the VigADN desktop application (the advisor's ADN / client
+# profile tool). The web app API lives in api.yaml. `/api/login`, `/api/logout` and
+# `/api/me/access-status` are intentionally documented in BOTH files (they are
+# shared): the desktop client calls login with ?api=true to receive the extra
+# `training` and `is_leader` flags.
+#
+# Every endpoint below answers only on https://panel.vigvita.com.mx. A request on
+# any other host gets 404.
+# =============================================================================
+
+global_specs:
+    scope: "/*"
+
+    constraints:
+        max_body_size: 5mb
+        max_header_size: 1mb
+        timeout:
+            read: 5s
+            read_headers: 5s
+            write: 10s
+            idle: 60s
+
+        on_request_limit_exceeded:
+            action: "429 Too Many Requests"
+            description: |
+                Requests are rate-limited per client IP at roughly 2 per second sustained, with a burst of 20.
+                Over that, the server responds 429 with a text/plain body; back off and retry rather than
+                treating it as a failure. A body over max_body_size is rejected with 400 instead.
+
+    # Standard responses for any endpoint
+    default_responses:
+        429:
+            contentType: text/plain
+            body: "Too Many Requests"
+            reason: "Per-IP rate limit exceeded"
+
+        500:
+            contentType: text/plain
+            body: "Internal server error"
+            reason: "Unexpected server-side failure"
+
+global_post_specs:
+    scope: "POST /*"
+
+    # Standar requirements for any POST endpoint
+    request:
+        contentType: application/json
+
+    # Standard responses for any POST endpoint
+    response:
+        400:
+            - contentType: text/plain
+              body: Bad Request
+              reason: |
+                  The HTTP request body is malformed or cannot be parsed, or it contains a field the endpoint does not
+                  define. Send only the documented fields: an unknown one is rejected outright, not ignored.
+
+        422:
+            - contentType: application/json
+              reason: "Business validation failed (e.g. invalid email format, missing required fields)."
+              body: { "errors": { "field_name": "error_slug" } }
+
+            - contentType: application/json
+              reason: |
+                  A field has the wrong JSON type (e.g. an integer where a string is expected). Note the body shape
+                  differs from the validation case above: the field/slug pair is returned at the top level, with no
+                  "errors" wrapper, and only the first offending field is reported.
+              body: { "field_name": "invalid" }
+
+permissions:
+    auth:
+        description: "Verifies user session using Authorization (Bearer <token>) header or (session) cookie. The two updater endpoints (/api/app-update and /api/app-update/download) require the header."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+    super_admin:
+        description: "Restricts access to users with the SuperAdmin role."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+    team_leader:
+        description: "Restricts access to users with the TeamLeader role."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+    advisor:
+        description: "Restricts access to users with the Advisor role."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+    advisor_trainee:
+        description: "Restricts access to users with the Advisor_Trainee role."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+    training:
+        description: "Restricts access to users with the Training role."
+        on_failure:
+            status: 404
+            contentType: "text/plain"
+
+roles:
+    description: "Application roles available to the frontend. Returned as the 'role' field on user objects."
+    values:
+        SuperAdmin:
+            description: "Full system access. Manages users, roles, and global configuration."
+        TeamLeader:
+            description: "Manages a team of advisors. Can view and manage their team's client profiles."
+        Advisor:
+            description: "Front-line sales role. Creates and manages client profiles (ADNs) and policy applications."
+        Advisor_Trainee:
+            description: |
+                Trainee version of Advisor. Can log in, log out, poll /api/me/access-status, send a report
+                (POST /api/app-reports) and check for and download updates (/api/app-update) — but NOT the profile endpoints, /api/team or /api/profile-advisors, which
+                all return 404 for a trainee. Use the `training` flag from the login response to keep the client out of those
+                screens; do not hide logout, which works for every authenticated role.
+        Training:
+            description: |
+                The training team. In this app it is treated exactly as an Advisor_Trainee: the same `training`
+                flag at login, the same endpoints available and the same ones answering 404.
+
+/api/login:
+    request:
+        method: POST
+        query:
+            api:
+                required: false
+                type: boolean
+                description: |
+                    The desktop client sets this to 'true' to inject the app-specific metadata ('training' and
+                    'is_leader') into the response. It is also what marks the login as coming from the desktop
+                    app, and what makes the device fields below count.
+        body:
+            email:
+                required: true
+            password:
+                required: true
+            device_token:
+                required: false
+                type: string
+                description: |
+                    The `device_token` of the last login response of THIS user on this installation; omit
+                    it when the app holds none for them. It is what lets the system administrator see
+                    which logins of a user came from the same device. The app never generates it: the
+                    server issues it. Must be a string when sent (another JSON type is answered 422,
+                    as for any field). A string that is empty, malformed, unknown or another user's
+                    never makes the login fail; the response then carries a new one.
+            device_name:
+                required: false
+                type: string
+                description: "The computer's name, as its user would recognise it (e.g. its hostname). Cut to 100 characters."
+            os:
+                required: false
+                type: string
+                description: "Operating system and version (e.g. 'Windows 11', 'macOS 15.1'). Cut to 50 characters."
+            app_version:
+                required: false
+                type: string
+                description: "The app's version (e.g. '1.0.4'). Cut to 32 characters."
+
+    responses:
+        200:
+            - contentType: application/json
+              reason: Credentials verified and session created
+              body:
+                  token: string
+                  name:
+                      type: string
+                      description: User's full name.
+                  redirect:
+                      type: string
+                      description: |
+                          The URL to which the server determines the user must be redirected
+                          based on their assigned role (e.g., /admin/dashboard, /trainee/calendar).
+                          SuperAdmin lands on /admin/dashboard and TeamLeader on /teamleader/home;
+                          the ADN dashboards a TeamLeader can read are automatically scoped to
+                          their own team. An Advisor_Trainee lands on /trainee/calendar and Training
+                          on /training/home.
+                  training:
+                      type: boolean
+                      required: false
+                      description: |
+                          This property will ONLY be injected (when ?api=true) and be exclusively true if the authenticated user
+                          holds the Advisor_Trainee or the Training role. Indicates learning limitations in place: the
+                          profile endpoints, /api/team and /api/profile-advisors return 404 for both roles.
+                  is_leader:
+                      type: boolean
+                      required: false
+                      description: |
+                          This property will ONLY be injected (when ?api=true) and be exclusively true if the authenticated user
+                          holds the TeamLeader or SuperAdmin role. Used by the desktop app to toggle leader-specific menus.
+                  device_token:
+                      type: string
+                      description: |
+                          Always present when ?api=true: 64 hexadecimal characters. Store it for the user who
+                          just logged in (one value per account on this installation, so that two people
+                          sharing a computer do not overwrite each other's), replacing any earlier one, and
+                          send it as `device_token` at that user's next login. It can differ from the one
+                          sent. Treat it as a secret: keep it where the app keeps the session token, never
+                          show it, log it or include it in a report. Without it, every login appears to the
+                          system administrator as a new device.
+
+        401:
+            - contentType: application/json
+              reason: "The email doesn't exist or the password is incorrect"
+              body: { "error": "invalid_credentials" }
+
+        403:
+            - contentType: application/json
+              reason: "The user's access period (employment_period) has expired"
+              body: { "error": "employment_period_ended" }
+
+        422:
+            - contentType: application/json
+              reason: "Required fields are missing or empty"
+              body: { "error": "missing_required_fields" }
+
+/api/app-reports:
+    permissions: [auth, super_admin, team_leader, advisor, advisor_trainee, training]
+    request:
+        method: POST
+        description: |
+            Sends a report to the system administrator: what the user wants to tell them plus the
+            app's own diagnostic text (errors, a crash trace, recent log lines — whatever helps).
+            Meant for a "send report" action the user triggers; available to the five roles
+            above and to no other. A report has one minute to upload: one that takes longer is
+            answered 400, or the connection is closed.
+
+            This route takes a body of up to 10 MiB (10,485,760 bytes) instead of the global
+            max_body_size, counted as sent: the JSON escaping of the log counts toward it, so a
+            log within its own limit can still be refused if most of it is written as \uXXXX
+            escapes. A larger body is answered 413 (400 when it was sent without a
+            Content-Length).
+
+            The 409 and the 413 are answered without reading the body: a client that is still
+            uploading may see the connection closed instead of the status.
+
+            One user can send 10 reports per hour; past that the answer is 409
+            `app_report_hourly_limit` until the oldest of those 10 is an hour old.
+
+            One user can send one report at a time, across all their devices: a second one
+            started while the first is still being received is answered 409
+            `app_report_in_progress`. Wait for the first to be answered before sending another.
+            If an upload was cut off without an answer (the connection dropped), the retry can
+            get this 409 for about a minute; retry after that.
+        body:
+            app_version:
+                required: true
+                type: string
+                max: 32
+                description: "The app's version (e.g. '1.0.4'). Up to 32 characters."
+            os:
+                required: true
+                type: string
+                max: 50
+                description: "Operating system and version (e.g. 'Windows 11'). Up to 50 characters."
+            comment:
+                required: false
+                type: string
+                max: 2000
+                description: "What the user wrote about the problem. Up to 2000 characters; may be omitted or empty."
+            log:
+                required: true
+                type: string
+                description: |
+                    The diagnostic text, as plain text. Up to 5 MiB (5,242,880 BYTES in UTF-8, not
+                    characters) after leading and trailing whitespace is removed: when the app holds
+                    more, send the most recent part. Over the cap returns `too_long`.
+    responses:
+        201:
+            - contentType: application/json
+              reason: "Report stored."
+              body: { "status": "success" }
+        409:
+            - contentType: application/json
+              reason: "The user already sent 10 reports in the last hour."
+              body: { "error": "app_report_hourly_limit" }
+            - contentType: application/json
+              reason: "Another report of the same user is still being received."
+              body: { "error": "app_report_in_progress" }
+        413:
+            - contentType: text/plain
+              reason: "The body is over 10 MiB."
+              body: "Request Entity Too Large\n"
+        422:
+            - contentType: application/json
+              reason: |
+                  Validation failed. Possible field errors:
+                  - app_version: required, too_long
+                  - os: required, too_long
+                  - comment: too_long
+                  - log: required, too_long
+              body: { "errors": { "field_name": "error_slug" } }
+        404:
+            - contentType: text/plain
+              body: "Not Found"
+              reason: |
+                  The request carried no valid session token, or the user's role is not one of the
+                  five that may send reports. Do not offer the action to other roles: the answer is
+                  the same one an ended session gets.
+
+/api/logout:
+    permissions: [auth]
+    request:
+        method: POST
+        description: |
+            Invalidates the caller's current session server-side. The desktop client
+            should call this on sign-out and then discard its stored token; any request
+            using the same token afterwards is rejected with 404. No request body.
+    responses:
+        200:
+            - contentType: application/json
+              reason: "Session invalidated."
+              body: { "status": "success" }
+        404:
+            - contentType: text/plain
+              body: "Not Found"
+              reason: "The request carried no valid session token."
+
+/api/me/access-status:
+    permissions: [auth]
+    request:
+        method: GET
+        description: |
+            Lightweight poll endpoint the desktop client uses to warn the user before their access ends.
+            access_expires_at is a future cutoff set when an admin revokes access. The auth middleware
+            enforces it on every request, so once it passes every authenticated request (including this
+            one) returns 404 — the client should treat that as "access ended" and log out. While access
+            is still valid this returns the (possibly null) cutoff so the client can show a countdown.
+            Available to every authenticated role (including Advisor_Trainee).
+    responses:
+        200:
+            - contentType: application/json
+              reason: "Access is still valid; returns the scheduled cutoff (or null)."
+              body:
+                  access_expires_at:
+                      type: string
+                      format: date-time
+                      nullable: true
+                      description: "RFC3339 cutoff after which access is denied, or null when no revocation is scheduled."
+
+/api/app-update:
+    permissions: [auth, super_admin, team_leader, advisor, advisor_trainee, training]
+    request:
+        method: GET
+        description: |
+            The update check of the desktop app: point the app's updater at this endpoint. The
+            answer has the shape the updater expects instead of this API's usual named envelopes:
+            204 when there is nothing to install, 200 with the release to install otherwise.
+
+            The session token must travel in the Authorization header (Bearer <token>): a request
+            that carries it only as the session cookie is answered 404. Available to the five
+            roles above and to no other, so check only once the user is logged in.
+
+            Every check also tells the server which version the app is running, and that is what
+            the system administrator sees as the version each user has: send the app's real
+            version and platform.
+
+            The release offered is the one in force whenever it is not `current_version` — also
+            when it is a LOWER version, which is what happens after a release is withdrawn and the
+            previous one is put back. The server does not decide whether it gets installed: that
+            is up to the app's updater.
+        query:
+            target:
+                required: true
+                type: string
+                description: "The operating system, as the updater names it (e.g. 'windows', 'darwin'). Lowercase letters, digits and underscores only, 1 to 16 characters."
+            arch:
+                required: true
+                type: string
+                description: "The architecture, as the updater names it (e.g. 'x86_64', 'aarch64'). Same characters and length as target."
+            bundle_type:
+                required: true
+                type: string
+                description: "The kind of installer the app was installed with, as the updater names it (e.g. 'nsis', 'msi', 'app'); 'unknown' when the app cannot tell. Same characters and length as target."
+            current_version:
+                required: true
+                type: string
+                description: "The version the app is running (e.g. '1.3.16'): MAJOR.MINOR.PATCH, optionally followed by a pre-release (-beta.1) and build metadata (+5); no leading 'v'; up to 32 characters."
+    responses:
+        204:
+            - reason: |
+                  Nothing to install, with no body: the app already runs the release in force, no
+                  release is published, or the release has no update file for this platform.
+        200:
+            - contentType: application/json
+              reason: "The release to install."
+              body:
+                  version:
+                      type: string
+                      description: "The version of the release (e.g. '1.3.17')."
+                  url:
+                      type: string
+                      description: |
+                          Where the update file is downloaded from: GET /api/app-update/download with
+                          its query already filled in. It takes the same Authorization header.
+                  signature:
+                      type: string
+                      description: "The signature of the update file, which the updater verifies the download with."
+                  notes:
+                      type: string
+                      required: false
+                      description: "The release notes. Absent when the release has none."
+                  pub_date:
+                      type: string
+                      format: date-time
+                      required: false
+                      description: "When the release was published (RFC 3339). Absent when the release does not say."
+        400:
+            - contentType: application/json
+              reason: "A query parameter is missing or does not have the format described above."
+              body: { "error": "invalid_filter" }
+        404:
+            - contentType: text/plain
+              body: "Not Found"
+              reason: |
+                  The request carried no valid session token, carried it only as a cookie, or the
+                  user's role is not one of the five. The answer is the same one an ended session
+                  gets.
+
+/api/app-update/download:
+    permissions: [auth, super_admin, team_leader, advisor, advisor_trainee, training]
+    request:
+        method: GET
+        description: |
+            Downloads the update file of the release in force. The app does not build this
+            address: it is the `url` of the 200 of GET /api/app-update, which the updater follows.
+
+            The session token must travel in the Authorization header (Bearer <token>), as in the
+            check. The answer is a redirect to a temporary address that serves the file. That
+            address works for one minute and takes no session token: follow it at once, request
+            it without the Authorization header, and ask this endpoint again instead of keeping
+            it. The server records the first time each user asks for each release.
+
+            Only the release in force can be downloaded. If another one took its place after the
+            check, the answer is 404; the next check offers the right one.
+        query:
+            version:
+                required: true
+                type: string
+                description: "The `version` the check answered. Same format as its current_version."
+            target:
+                required: true
+                type: string
+                description: "As in GET /api/app-update."
+            arch:
+                required: true
+                type: string
+                description: "As in GET /api/app-update."
+            bundle_type:
+                required: true
+                type: string
+                description: "As in GET /api/app-update."
+    responses:
+        302:
+            - reason: "The temporary address of the file is in the Location header."
+        400:
+            - contentType: application/json
+              reason: "A query parameter is missing or does not have the format described above."
+              body: { "error": "invalid_filter" }
+        404:
+            - contentType: text/plain
+              body: "Not Found"
+              reason: |
+                  `version` is not the release in force, or that release has no update file for
+                  this platform. Also what a request with no valid session token in the
+                  Authorization header gets, and a role that is not one of the five.
+
+/api/profiles/new:
+    permissions: [auth, super_admin, team_leader, advisor]
+    request:
+        method: POST
+        body:
+            clients:
+                type: array
+                description: "A list of client objects to be created. Minimum of 1 client."
+                items:
+                    id:
+                        required: false
+                        description: |
+                            When sent, it must be a valid UUID. If it matches one of your own profiles, that profile is
+                            updated. If it matches no profile at all, a new one is created UNDER THE UUID YOU SENT — it
+                            is not replaced, and it does not come back in the `data` array. The server only overrides
+                            your UUID when it belongs to another advisor's profile; that is the one case where a
+                            replacement UUID is generated and returned.
+                            Omit the field entirely to have the server generate the UUID and return it in `data`.
+                            A string that is not a well-formed UUID fails at decode time and returns 400
+                            text/plain, NOT a 422 field error — only a wrong JSON type (a number here) gives 422.
+                    advisor_id:
+                        required: false
+                        type: string
+                        format: uuid
+                        description: |
+                            When optionally sent, the UUID of the user this ADN is attributed to instead of the
+                            caller. Allowed for:
+                              - a user who reports directly to the caller, whatever their role;
+                              - for the SuperAdmin only, any user with the Advisor role whose access has not
+                                ended (an advisor inside their notice period still counts), whoever their
+                                leader is.
+                            GET /api/profile-advisors lists exactly these users. Anyone else returns 403 — for
+                            the SuperAdmin too: a TeamLeader, a trainee or any other role that does not report
+                            to them, and an advisor whose access ended. One exception, for the SuperAdmin only:
+                            saving again (same `id`, same `advisor_id`) an ADN it created for that user is
+                            always accepted, so keep sending the advisor_id an ADN was created with.
+                    name:
+                        required: true
+                        type: string
+                        description: |
+                            The name of the client. Required, and capped at 100 BYTES in UTF-8 — not characters.
+                            Accented letters cost 2 bytes each, so a name like "José María Rodríguez Peña" counts
+                            more than its character length. Over the cap returns `too_long`.
+                        example: "Juan Pérez"
+                    created_at:
+                        required: false
+                        type: string
+                        format: date-time
+                        description: |
+                            Accepted but not applied: the creation timestamp is always the server's clock, and that is
+                            what GET /api/profiles returns. Sending a backdated value will not change it.
+                        example: "2026-03-10T15:00:00Z"
+                    is_closed:
+                        required: false
+                        type: boolean
+                        description: "Accepted but has no effect: it is not stored as a queryable field and is never returned."
+                        example: false
+                    acquisition_status:
+                        required: true
+                        type: string
+                        description: "Current status of the profile acquisition. Must be one of: 'pending', 'cancelled', 'completed'."
+                        example: "pending"
+                    accompaniment_status:
+                        required: true
+                        type: string
+                        enum: [unaccompanied, demonstration, observation]
+                        description: |
+                            How the advisor handled the profile during creation. Required.
+                            Feeds the global and per-advisor dashboard breakdowns.
+                            Values: 'unaccompanied', 'demonstration', 'observation'.
+                            An accompanied ADN is credited to the caller's own leader when the caller keeps
+                            it, and to the caller when it is written for somebody else (advisor_id).
+                        example: "unaccompanied"
+                    closing_types:
+                        required: false
+                        type: array
+                        items:
+                            type: string
+                        description: "Types of policies or plans closed for this client."
+                    data:
+                        required: false
+                        type: object
+                        description: "Detailed client data payload including Profile, Referrals, Assets, Insurance, etc."
+                        $ref: "#/components/schemas/ClientData"
+
+    responses:
+        201:
+            - contentType: application/json
+              reason: "Client profiles created successfully."
+              body:
+                  data:
+                      type: array
+                      description: |
+                          The UUIDs the SERVER generated — one for each client you sent without an `id`, plus any whose
+                          `id` collided with another advisor's profile. Clients you sent with your own or an unused
+                          `id` keep that UUID and do not appear here, so this array can be empty on a successful call.
+                      items:
+                          type: string
+                          format: uuid
+                          example: "123e4567-e89b-12d3-a456-426614174000"
+        403:
+            - contentType: application/json
+              reason: |
+                  The authenticated user is not authorized to attribute an ADN to one of the advisor_id
+                  sent (see the field). Nothing was written, whichever entry it was.
+              body: { "error": "not_authorized_for_advisor" }
+        404:
+            - contentType: application/json
+              reason: "One or more of the specified advisor_ids could not be found."
+              body: { "error": "some_advisors_not_found" }
+        422:
+            - contentType: application/json
+              reason: |
+                  Validation error. Client name is missing or over 100 bytes; acquisition_status is missing or not in
+                  the valid enum (both cases return `invalid`, never `required`) or exceeds 50 characters;
+                  accompaniment_status is missing or not in the valid enum; or a referral note exceeds 255 bytes.
+                  Note the referral key omits the `data.` segment present in the request path.
+              body:
+                  errors:
+                      "clients[0].name": "required|too_long"
+                      "clients[0].acquisition_status": "invalid|too_long"
+                      "clients[0].accompaniment_status": "required|invalid"
+                      "clients[0].referrals[0].notes": "too_long"
+
+            - contentType: application/json
+              reason: "No clients sent."
+              body:
+                  errors:
+                      "clients": "required"
+
+/api/profiles:
+    permissions: [auth, super_admin, team_leader, advisor]
+
+    request:
+        method: GET
+
+    response:
+        200:
+            - contentType: application/json
+              reason: "Returns a summary list of all ADNs (Client Profiles) where the authenticated user is involved either as the assigned advisor or as the creator."
+              body:
+                  profiles:
+                      - id: "uuid-string"
+                        client_name: "Juan Perez"
+                        status: "pending"
+                        accompaniment_status:
+                            type: string
+                            enum: [unaccompanied, demonstration, observation]
+                            description: "How the advisor handled the profile during creation."
+                            example: "unaccompanied"
+                        created_at: "2026-04-22T00:00:00Z"
+                        needs_resync:
+                            type: boolean
+                            description: "If true, the server could not return this profile's detail payload. The client should NOT delete local data and must re-send the profile to restore it."
+                            example: false
+                        referrals:
+                            type: array
+                            items:
+                                $ref: "#/components/schemas/Referral"
+                        relationship:
+                            created_by: "Name of the creator (if created for this advisor by their leader or the SuperAdmin)"
+                            created_for: "Name of the advisor (if created by the caller for somebody else)"
+
+/api/profiles/{id}:
+    permissions: [auth, super_admin, team_leader, advisor]
+
+    request:
+        method: GET
+
+    response:
+        200:
+            - contentType: application/json
+              reason: "Returns a single client profile with its full data payload."
+              body:
+                  id: "uuid-string"
+                  client_name: "Juan Perez"
+                  status: "pending"
+                  accompaniment_status:
+                      type: string
+                      enum: [unaccompanied, demonstration, observation]
+                      description: "How the advisor handled the profile during creation."
+                      example: "unaccompanied"
+                  created_at: "2026-04-22T00:00:00Z"
+                  needs_resync:
+                      type: boolean
+                      description: "If true, the server could not return this profile's detail payload. The client should NOT delete local data and must re-send the profile to restore it."
+                      example: false
+                  relationship:
+                      created_by: "Name of the creator (if created for this advisor by their leader or the SuperAdmin)"
+                      created_for: "Name of the advisor (if created by the caller for somebody else)"
+                  data:
+                      $ref: "#/components/schemas/ClientData"
+        404:
+            - contentType: text/plain
+              reason: "Profile not found or not accessible by the user."
+
+    delete:
+        method: DELETE
+        permissions: [auth, super_admin, team_leader, advisor]
+
+        response:
+            200:
+                - contentType: application/json
+                  reason: "Profile deleted successfully. It stops appearing in every profile listing."
+                  body:
+                      message: "Profile deleted successfully"
+            404:
+                - contentType: text/plain
+                  reason: "Profile not found or not accessible by the user."
+
+/api/team:
+    permissions: [auth, super_admin, team_leader]
+    request:
+        method: GET
+        description: |
+            Returns the id and name of every user assigned to the current user's direct subordinate team, newest
+            first. Members whose access has been revoked are still listed; only removed users drop out.
+    responses:
+        200:
+            - contentType: application/json
+              reason: "Successful retrieval of team members."
+              body:
+                  data:
+                      type: array
+                      description: "List of team member objects."
+                      items:
+                          type: object
+                          properties:
+                              id:
+                                  type: string
+                                  format: uuid
+                                  description: "Member's public UUID."
+                              name:
+                                  type: string
+                                  description: "Full name of the member."
+
+/api/profile-advisors:
+    permissions: [auth, super_admin, team_leader]
+    request:
+        method: GET
+        description: |
+            The users the caller can create an ADN for right now — the values accepted as advisor_id by
+            POST /api/profiles/new — ordered by name. For a TeamLeader: the users who report directly to
+            them, the same people as /api/team. For the SuperAdmin: those, plus every user with the Advisor
+            role whose access has not ended, whoever their leader is. Direct reports are listed whatever
+            their role and even after their access ended; only removed users drop out. The caller is never
+            included (leave advisor_id out to keep an ADN). /api/team is unchanged and keeps working; use
+            this list for the "create for" picker so the SuperAdmin sees every advisor it can pick.
+    responses:
+        200:
+            - contentType: application/json
+              reason: "Returns the pickable users; an empty array when there are none."
+              body:
+                  advisors:
+                      type: array
+                      items:
+                          type: object
+                          properties:
+                              id:
+                                  type: string
+                                  format: uuid
+                                  description: "The user's public UUID, to send as advisor_id."
+                              name:
+                                  type: string
+                                  description: "Full name of the user."
+
+components:
+    schemas:
+        ClientData:
+            type: object
+            description: "Detailed client data payload including Profile, Referrals, Assets, Insurance, etc."
+            properties:
+                profile:
+                    type: object
+                    properties:
+                        phone: { type: string }
+                        occupation: { type: string }
+                        hobbies: { type: string }
+                        sport: { type: string }
+                        smoker: { type: boolean }
+                        birth_date: { type: string }
+                        marital_status: { type: string }
+                        spouse_name: { type: string }
+                        spouse_phone: { type: string }
+                        spouse_birth_date: { type: string }
+                        spouse_occupation: { type: string }
+                        spouse_smoker: { type: boolean }
+                        spouse_hobbies: { type: string }
+                        spouse_sport: { type: string }
+                        dependents:
+                            type: array
+                            items:
+                                type: object
+                                properties:
+                                    name: { type: string }
+                                    age: { type: integer }
+                                    relationship: { type: string }
+                                    notes: { type: string }
+                        note_protection: { type: string }
+                        note_education: { type: string }
+                        note_savings: { type: string }
+                        note_retirement: { type: string }
+                        note_health: { type: string }
+                        note_risks: { type: string }
+                children:
+                    type: array
+                    items:
+                        type: object
+                        properties:
+                            name: { type: string }
+                            age: { type: integer }
+                            university: { type: string }
+                            years_remaining: { type: integer }
+                            projected_cost: { type: number }
+                            annual_savings: { type: number }
+                retirement:
+                    type: object
+                    properties:
+                        life_expectancy: { type: integer }
+                        retirement_age: { type: integer }
+                        monthly_amount: { type: number }
+                        current_age: { type: integer }
+                assets:
+                    type: object
+                    properties:
+                        savings: { type: number }
+                        house: { type: number }
+                        other_properties: { type: number }
+                        vehicles: { type: number }
+                        investments: { type: number }
+                        other: { type: number }
+                liabilities:
+                    type: object
+                    properties:
+                        mortgage: { type: number }
+                        loans: { type: number }
+                        credit_cards: { type: number }
+                        credit_limit: { type: number }
+                        other: { type: number }
+                insurance:
+                    type: object
+                    properties:
+                        individual:
+                            type: object
+                            properties:
+                                company: { type: string }
+                                plan: { type: string }
+                                coverage_amount: { type: number }
+                                premium: { type: number }
+                        group:
+                            type: object
+                            properties:
+                                company: { type: string }
+                                plan: { type: string }
+                                coverage_amount: { type: number }
+                                premium: { type: number }
+                        other:
+                            type: object
+                            properties:
+                                company: { type: string }
+                                plan: { type: string }
+                                coverage_amount: { type: number }
+                                premium: { type: number }
+                income:
+                    type: object
+                    properties:
+                        holder: { type: number }
+                        spouse: { type: number }
+                        holder_benefits: { type: string }
+                        spouse_benefits: { type: string }
+                fixed_expenses:
+                    type: object
+                    properties:
+                        utilities: { type: number }
+                        housing: { type: number }
+                        food: { type: number }
+                        schools: { type: number }
+                        transportation: { type: number }
+                        insurance: { type: number }
+                variable_expenses:
+                    type: object
+                    properties:
+                        credit_payments: { type: number }
+                        recreation: { type: number }
+                        entertainment: { type: number }
+                        household: { type: number }
+                        health: { type: number }
+                        other: { type: number }
+                death_expenses:
+                    type: object
+                    properties:
+                        funeral_costs: { type: number }
+                        disability_costs: { type: number }
+                plan_details:
+                    type: object
+                    properties:
+                        other_income: { type: number }
+                        interest_rate: { type: number }
+                        protection_plan: { type: number }
+                        savings_plan: { type: number }
+                appointment:
+                    type: object
+                    properties:
+                        day: { type: string }
+                        month: { type: string }
+                        time: { type: string }
+                        location: { type: string }
+                        needs_decision_maker: { type: boolean }
+                        decision_maker_name: { type: string }
+                referrals:
+                    type: array
+                    items:
+                        $ref: "#/components/schemas/Referral"
+                notes:
+                    type: string
+                priority_levels:
+                    type: array
+                    items:
+                        type: object
+                        properties:
+                            id: { type: string }
+                            label: { type: string }
+                            color: { type: string }
+                            icon: { type: string }
+
+        Referral:
+            type: object
+            properties:
+                name: { type: string }
+                age: { type: integer }
+                marital_status: { type: string }
+                occupation: { type: string }
+                phone: { type: string }
+                circle: { type: string }
+                family_group: { type: string }
+                notes: { type: string, maxLength: 255, description: "Free-text note for this referral. Max 255 BYTES in UTF-8, not characters — accents count double." }

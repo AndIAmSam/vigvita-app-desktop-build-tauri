@@ -4,7 +4,14 @@ import { View, Text, StyleSheet, TouchableOpacity, Modal, Linking, Platform, Saf
 import { FontAwesome } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useFinancialData } from '../../context/FinancialContext';
-import { APP_VERSION, APP_RELEASE_NOTES, APP_RELEASE_NOTES_URL } from '../../constants/AppInfo';
+import {
+    APP_VERSION,
+    APP_RELEASE_NOTES,
+    APP_RELEASE_NOTES_URL,
+    PRIVACY_POLICY_URL,
+    TERMS_AND_CONDITIONS_URL,
+} from '../../constants/AppInfo';
+import { openExternalUrl } from '../../utils/legalConsent';
 import { APP_REPORT_MAX_COMMENT_CHARS } from '../../utils/apiClient';
 
 // --- COLORES (Consistentes con Tablero) ---
@@ -22,6 +29,9 @@ const COLORS = {
 export default function ConfiguracionScreen() {
     const router = useRouter();
     const {
+        advisor,
+        listaClientes,
+        forceSync,
         logout,
         showAlert,
         isOnline,
@@ -31,6 +41,11 @@ export default function ConfiguracionScreen() {
     } = useFinancialData();
     const [modalNotasVisible, setModalNotasVisible] = useState(false);
     const [modalLogoutVisible, setModalLogoutVisible] = useState(false);
+    const [isSyncingBeforeLogout, setIsSyncingBeforeLogout] = useState(false);
+
+    const pendingUnsyncedCount = !advisor?.training && Array.isArray(listaClientes)
+        ? listaClientes.filter((c) => !c.sincronizado).length
+        : 0;
 
     // --- ESTADOS ENVÍO DE REPORTE (API Desktop v19: POST /api/app-reports) ---
     const [modalReportVisible, setModalReportVisible] = useState(false);
@@ -43,10 +58,32 @@ export default function ConfiguracionScreen() {
     };
 
     const confirmLogout = async () => {
+        if (isSyncingBeforeLogout) return;
         setModalLogoutVisible(false);
         setReportComment("");
         setReportError(null);
-        await logout();
+        await logout("manual");
+        router.replace('/');
+    };
+
+    const confirmSyncAndLogout = async () => {
+        if (isSyncingBeforeLogout) return;
+        setIsSyncingBeforeLogout(true);
+        let syncResult = "";
+        try {
+            if (typeof forceSync === 'function') {
+                syncResult = await forceSync(undefined, true);
+            }
+        } finally {
+            setIsSyncingBeforeLogout(false);
+        }
+        setModalLogoutVisible(false);
+        setReportComment("");
+        setReportError(null);
+        // Si forceSync ya cerró sesión por revocación (401/404), evitar doble logout
+        if (!syncResult.startsWith("ERROR: Sesión Inválida")) {
+            await logout("manual");
+        }
         router.replace('/');
     };
 
@@ -187,6 +224,47 @@ export default function ConfiguracionScreen() {
 
                     <Animated.View style={[styles.card, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
                         <View style={styles.cardHeaderRow}>
+                            <View style={[styles.iconBox, { backgroundColor: '#e0f2fe' }]}>
+                                <FontAwesome name="balance-scale" size={16} color={COLORS.azul1} />
+                            </View>
+                            <Text style={styles.cardTitle}>Legal</Text>
+                        </View>
+
+                        <TouchableOpacity
+                            style={styles.optionItem}
+                            onPress={() => openExternalUrl(PRIVACY_POLICY_URL)}
+                            activeOpacity={0.7}
+                            accessibilityRole="link"
+                        >
+                            <View style={styles.optionIconContainer}>
+                                <FontAwesome name="lock" size={20} color={COLORS.azul1} />
+                            </View>
+                            <View style={styles.optionTextContainer}>
+                                <Text style={styles.optionTitle}>Aviso de Privacidad</Text>
+                                <Text style={styles.optionDesc}>Consulta nuestro aviso de privacidad en el navegador</Text>
+                            </View>
+                            <FontAwesome name="external-link" size={14} color={COLORS.textoGris} />
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                            style={[styles.optionItem, { marginTop: 12 }]}
+                            onPress={() => openExternalUrl(TERMS_AND_CONDITIONS_URL)}
+                            activeOpacity={0.7}
+                            accessibilityRole="link"
+                        >
+                            <View style={styles.optionIconContainer}>
+                                <FontAwesome name="file-text-o" size={18} color={COLORS.azul1} />
+                            </View>
+                            <View style={styles.optionTextContainer}>
+                                <Text style={styles.optionTitle}>Términos y Condiciones</Text>
+                                <Text style={styles.optionDesc}>Consulta los términos y condiciones de uso en el navegador</Text>
+                            </View>
+                            <FontAwesome name="external-link" size={14} color={COLORS.textoGris} />
+                        </TouchableOpacity>
+                    </Animated.View>
+
+                    <Animated.View style={[styles.card, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
+                        <View style={styles.cardHeaderRow}>
                             <View style={[styles.iconBox, { backgroundColor: '#fee2e2' }]}>
                                 <FontAwesome name="shield" size={16} color="#ef4444" />
                             </View>
@@ -267,14 +345,27 @@ export default function ConfiguracionScreen() {
                 {/* --- MODAL CERRAR SESIÓN --- */}
                 <Modal visible={modalLogoutVisible} animationType="fade" transparent>
                     <View style={styles.modalOverlayCierre}>
-                        <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={() => setModalLogoutVisible(false)} />
+                        <TouchableOpacity
+                            style={StyleSheet.absoluteFill}
+                            activeOpacity={1}
+                            disabled={isSyncingBeforeLogout}
+                            onPress={() => {
+                                if (!isSyncingBeforeLogout) setModalLogoutVisible(false);
+                            }}
+                        />
                         <View style={styles.modalContentCierre}>
                             <View style={styles.modalHeaderCierre}>
                                 <View style={{ flex: 1 }}>
                                     <Text style={[styles.modalSubtitleCierre, { color: '#ef4444' }]}>Seguridad</Text>
                                     <Text style={styles.modalTitleCierre} numberOfLines={1}>Cerrar Sesión</Text>
                                 </View>
-                                <TouchableOpacity style={styles.closeBtnIcon} onPress={() => setModalLogoutVisible(false)}>
+                                <TouchableOpacity
+                                    style={[styles.closeBtnIcon, isSyncingBeforeLogout && { opacity: 0.4 }]}
+                                    disabled={isSyncingBeforeLogout}
+                                    onPress={() => {
+                                        if (!isSyncingBeforeLogout) setModalLogoutVisible(false);
+                                    }}
+                                >
                                     <FontAwesome name="times" size={16} color={COLORS.textoGris} />
                                 </TouchableOpacity>
                             </View>
@@ -283,21 +374,62 @@ export default function ConfiguracionScreen() {
                                 <FontAwesome name="sign-out" size={28} color="#ef4444" style={{ marginLeft: 4 }} />
                             </View>
 
-                            <Text style={{ fontSize: 16, color: COLORS.negro, textAlign: 'center', marginBottom: 25, lineHeight: 22, paddingHorizontal: 10 }}>
+                            <Text style={{ fontSize: 16, color: COLORS.negro, textAlign: 'center', marginBottom: pendingUnsyncedCount > 0 ? 14 : 25, lineHeight: 22, paddingHorizontal: 10 }}>
                                 ¿Estás seguro de que deseas salir de tu cuenta?
                             </Text>
 
+                            {pendingUnsyncedCount > 0 && (
+                                <View style={styles.reportWarningBox}>
+                                    <FontAwesome name="exclamation-triangle" size={15} color="#d97706" style={{ marginRight: 8 }} />
+                                    <Text style={styles.reportWarningText}>
+                                        {isOnline
+                                            ? `Tienes ${pendingUnsyncedCount} prospecto(s) sin sincronizar. Te recomendamos sincronizar antes de salir para no dejar datos locales.`
+                                            : `Tienes ${pendingUnsyncedCount} prospecto(s) sin sincronizar (sin conexión). Al salir quedarán aislados únicamente para tu cuenta.`}
+                                    </Text>
+                                </View>
+                            )}
+
+                            {pendingUnsyncedCount > 0 && isOnline && (
+                                <TouchableOpacity
+                                    style={[
+                                        { width: '100%', paddingVertical: 14, borderRadius: 12, backgroundColor: COLORS.verde, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8, marginBottom: 10 },
+                                        isSyncingBeforeLogout && { opacity: 0.6 },
+                                    ]}
+                                    onPress={confirmSyncAndLogout}
+                                    disabled={isSyncingBeforeLogout}
+                                >
+                                    {isSyncingBeforeLogout ? (
+                                        <ActivityIndicator size="small" color="#fff" />
+                                    ) : (
+                                        <FontAwesome name="cloud-upload" size={15} color="#fff" />
+                                    )}
+                                    <Text style={{ fontWeight: 'bold', color: '#fff', fontSize: 15 }}>
+                                        {isSyncingBeforeLogout ? "Sincronizando..." : "Sincronizar y Salir"}
+                                    </Text>
+                                </TouchableOpacity>
+                            )}
+
                             <View style={{ flexDirection: 'row', width: '100%', gap: 12 }}>
                                 <TouchableOpacity
-                                    style={{ flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#f3f4f6', alignItems: 'center' }}
-                                    onPress={() => setModalLogoutVisible(false)}>
+                                    style={[
+                                        { flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#f3f4f6', alignItems: 'center' },
+                                        isSyncingBeforeLogout && { opacity: 0.5 },
+                                    ]}
+                                    onPress={() => setModalLogoutVisible(false)}
+                                    disabled={isSyncingBeforeLogout}>
                                     <Text style={{ fontWeight: 'bold', color: COLORS.textoGris, fontSize: 15 }}>Cancelar</Text>
                                 </TouchableOpacity>
 
                                 <TouchableOpacity
-                                    style={{ flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#ef4444', alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8 }}
-                                    onPress={confirmLogout}>
-                                    <Text style={{ fontWeight: 'bold', color: '#fff', fontSize: 15 }}>Sí, Salir</Text>
+                                    style={[
+                                        { flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: '#ef4444', alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8 },
+                                        isSyncingBeforeLogout && { opacity: 0.5 },
+                                    ]}
+                                    onPress={confirmLogout}
+                                    disabled={isSyncingBeforeLogout}>
+                                    <Text style={{ fontWeight: 'bold', color: '#fff', fontSize: 15 }}>
+                                        {pendingUnsyncedCount > 0 ? "Salir sin sincronizar" : "Sí, Salir"}
+                                    </Text>
                                 </TouchableOpacity>
                             </View>
                         </View>

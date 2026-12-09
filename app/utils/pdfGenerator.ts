@@ -35,7 +35,32 @@ const styles = `
   .grid { display: flex; flex-wrap: wrap; gap: 15px; }
   .col { flex: 1; min-width: 45%; }
   .sub-title { font-weight: bold; border-bottom: 1px solid #999; margin-bottom: 4px; margin-top: 4px; font-size: 10px; text-transform: uppercase; padding-bottom: 2px; }
+  .pdf-shell { position: relative; }
+  .pdf-content { position: relative; z-index: 1; }
+  .internal-watermark-layer { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 0; pointer-events: none; overflow: hidden; display: flex; flex-direction: column; justify-content: space-around; align-items: center; }
+  .internal-watermark-text { font-size: 20px; font-weight: bold; color: rgba(38, 101, 173, 0.055); transform: rotate(-28deg); white-space: nowrap; letter-spacing: 2px; user-select: none; }
+  .confidential-footer { font-size: 8px; text-align: center; margin-top: 12px; padding: 6px 8px; border-top: 1px solid #cbd5e1; color: #475569; background-color: #f8fafc; page-break-inside: avoid; }
 `;
+
+/**
+ * Escapa caracteres HTML peligrosos para prevenir inyección HTML / DOM XSS
+ * al renderizar el reporte en WebView (Tauri) o Web (`element.innerHTML`).
+ */
+export const escapeHtml = (val: unknown): string => {
+  if (val === null || val === undefined) return "";
+  return String(val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+};
+
+const safeHexColor = (val: unknown, fallback = "#2665ad"): string => {
+  if (typeof val !== "string") return fallback;
+  const trimmed = val.trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : fallback;
+};
 
 export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
   // --- LÓGICA DE CARGA DE LOGOS ---
@@ -70,9 +95,9 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
   ]);
 
   const widths = ["35%", "55%", "75%", "95%"];
-  const txt = (val: string) =>
-    val && String(val).trim() !== ""
-      ? val
+  const txt = (val: unknown) =>
+    val !== null && val !== undefined && String(val).trim() !== ""
+      ? escapeHtml(String(val))
       : '<span class="no-aplica">N/A</span>';
   const money = (val: string | number) => {
     const num = typeof val === "string" ? parseFloat(val) : val;
@@ -81,12 +106,23 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
       : "$0.00";
   };
   const parse = (val: string) => parseFloat(val) || 0;
-  const today = new Date().toLocaleDateString("es-MX", {
+  const now = new Date();
+  const today = now.toLocaleDateString("es-MX", {
     weekday: "long",
     year: "numeric",
     month: "long",
     day: "numeric",
   });
+  const generatedAt = now.toLocaleString("es-MX");
+
+  const advisorNameRaw = typeof data.advisor?.nombre === "string" ? data.advisor.nombre.trim() : "";
+  const advisorEmailRaw = typeof data.advisor?.email === "string" ? data.advisor.email.trim() : "";
+  const advisorIdentity = advisorNameRaw && advisorEmailRaw
+    ? `${escapeHtml(advisorNameRaw)} (${escapeHtml(advisorEmailRaw)})`
+    : escapeHtml(advisorNameRaw || advisorEmailRaw || "Asesor autorizado");
+  const watermarkLabel = escapeHtml(
+    `USO INTERNO · ${advisorNameRaw || advisorEmailRaw || "VIGADN"} · ${generatedAt}`
+  );
 
   const prestTitularMensual = parse(data.ingresos.prestacionesTitular) / 12;
   const prestConyugeMensual = parse(data.ingresos.prestacionesConyuge) / 12;
@@ -122,20 +158,29 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
     dependientesHtml = data.perfil.dependientes
       .map(
         (d: any) =>
-          `<div>${d.nombre || ""} <span style="font-size:9px; color:#555;">(${d.parentesco || "?"}, ${d.edad || "?"} años)</span>${d.notas ? `<br/><span style="font-size:8px; color:#777; margin-left:5px;">Notas: ${d.notas}</span>` : ""}</div>`,
+          `<div>${escapeHtml(d.nombre || "")} <span style="font-size:9px; color:#555;">(${escapeHtml(d.parentesco || "?")}, ${escapeHtml(d.edad || "?")} años)</span>${d.notas ? `<br/><span style="font-size:8px; color:#777; margin-left:5px;">Notas: ${escapeHtml(d.notas)}</span>` : ""}</div>`,
       )
       .join("");
   } else if (
     typeof data.perfil.dependientes === "string" &&
     data.perfil.dependientes !== ""
   ) {
-    dependientesHtml = data.perfil.dependientes;
+    dependientesHtml = escapeHtml(data.perfil.dependientes);
   }
 
   let html = `
     <html>
       <head><meta charset="utf-8"><style>${styles}</style></head>
       <body>
+        <div class="pdf-shell">
+        ${type === "asesor" ? `
+        <div class="internal-watermark-layer" aria-hidden="true">
+          <div class="internal-watermark-text">${watermarkLabel}</div>
+          <div class="internal-watermark-text">${watermarkLabel}</div>
+          <div class="internal-watermark-text">${watermarkLabel}</div>
+        </div>
+        ` : ""}
+        <div class="pdf-content">
         <div class="header-container" style="display: flex; align-items: center; justify-content: space-between;">
             
             <div style="flex: 1; text-align: left;">
@@ -147,8 +192,8 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
                 <div style="font-size: 10px; margin-top: 5px; color: #555;">
                     <strong>${type === "asesor" ? "REPORTE INTERNO" : "REPORTE CLIENTE"}</strong> <br/>
                     Cliente: ${txt(data.nombreCliente)} <br/>
-                    Asesor: ${data.advisor?.nombre ? txt(data.advisor.nombre) : "______________________"} <br/>
-                    ${today}
+                    Asesor: ${advisorNameRaw ? escapeHtml(advisorNameRaw) : "______________________"} <br/>
+                    ${escapeHtml(today)}
                 </div>
             </div>
 
@@ -201,12 +246,13 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
         .map((level: any, index: number) => {
           const priorityNum = data.piramideLevels.length - index;
           const isProteccion = level.id === "pro" || level.label === "PROTECCIÓN" || level.label === "ESTILO DE VIDA";
-          const labelText = isProteccion ? "ESTILO DE VIDA" : level.label;
+          const labelText = isProteccion ? "ESTILO DE VIDA" : escapeHtml(level.label);
           const sublabelText = isProteccion ? ` <span style="font-size: 8px; font-weight: normal; opacity: 0.9; text-transform: none;">(Protección Familiar)</span>` : "";
+          const safeBgColor = safeHexColor(level.color);
 
           // SOLUCIÓN DEFINITIVA: Alturas exactas, line-height con !important y bloqueos de margen
           return `
-                <div style="width: ${widths[index]}; background-color: ${level.color}; color: white; margin: 0 auto 5px auto; font-weight: bold; border-radius: 20px; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; position: relative; box-shadow: 0 2px 4px rgba(0,0,0,0.2); box-sizing: border-box; padding: 6px 15px 12px 35px;">
+                <div style="width: ${widths[index] || "95%"}; background-color: ${safeBgColor}; color: white; margin: 0 auto 5px auto; font-weight: bold; border-radius: 20px; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; position: relative; box-shadow: 0 2px 4px rgba(0,0,0,0.2); box-sizing: border-box; padding: 6px 15px 12px 35px;">
                     
                     <div style="position: absolute; top: 7px; left: 10px; background-color: rgba(255,255,255,0.3); border-radius: 50%; width: 18px; height: 18px; text-align: center; border: 1px solid rgba(255,255,255,0.6); box-sizing: border-box; padding-bottom: 8px;">
                         <span style="font-size: 10px; font-weight: bold; position: relative; top: -4px;">${priorityNum}</span>
@@ -222,12 +268,12 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
         ${type === "asesor" ? `
         <div style="margin-top:10px; background:#f9fafb; padding:8px; border:1px solid #ccc; font-size: 10px; page-break-inside: avoid;">
             <div style="font-weight:bold; margin-bottom:4px;">NOTAS DE ENTREVISTA:</div>
-            ${data.perfil.notaProteccion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Protección:</strong> ${data.perfil.notaProteccion}</div>` : ""}
-            ${data.perfil.notaEducacion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Educación:</strong> ${data.perfil.notaEducacion}</div>` : ""}
-            ${data.perfil.notaAhorro ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Ahorro:</strong> ${data.perfil.notaAhorro}</div>` : ""}
-            ${data.perfil.notaJubilacion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Jubilación:</strong> ${data.perfil.notaJubilacion}</div>` : ""}
-            ${data.perfil.notaSalud ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Salud:</strong> ${data.perfil.notaSalud}</div>` : ""}
-            ${data.perfil.notaRiesgos ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Riesgos:</strong> ${data.perfil.notaRiesgos}</div>` : ""}
+            ${data.perfil.notaProteccion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Protección:</strong> ${escapeHtml(data.perfil.notaProteccion)}</div>` : ""}
+            ${data.perfil.notaEducacion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Educación:</strong> ${escapeHtml(data.perfil.notaEducacion)}</div>` : ""}
+            ${data.perfil.notaAhorro ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Ahorro:</strong> ${escapeHtml(data.perfil.notaAhorro)}</div>` : ""}
+            ${data.perfil.notaJubilacion ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Jubilación:</strong> ${escapeHtml(data.perfil.notaJubilacion)}</div>` : ""}
+            ${data.perfil.notaSalud ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Salud:</strong> ${escapeHtml(data.perfil.notaSalud)}</div>` : ""}
+            ${data.perfil.notaRiesgos ? `<div style="margin-bottom:2px; line-height: 1.3 !important;"><strong>Riesgos:</strong> ${escapeHtml(data.perfil.notaRiesgos)}</div>` : ""}
         </div>
         ` : ""}
     `;
@@ -247,7 +293,7 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
             <thead><tr><th>Hijo</th><th>Edad</th><th>Faltan</th><th>Universidad</th><th style="text-align: right;">Costo</th><th style="text-align: right;">Ahorro Anual</th></tr></thead>
             <tbody>
                 ${hijosActivos.length > 0
-      ? hijosActivos.map((h: any) => `<tr><td>${txt(h.nombre)}</td><td>${txt(h.edad)}</td><td>${h.yearsFaltantes}</td><td>${txt(h.universidad)}</td><td style="text-align: right;">${money(h.costoProyectado)}</td><td style="text-align: right;">${money(h.ahorroAnual)}</td></tr>`).join("")
+      ? hijosActivos.map((h: any) => `<tr><td>${txt(h.nombre)}</td><td>${txt(h.edad)}</td><td>${escapeHtml(h.yearsFaltantes ?? 0)}</td><td>${txt(h.universidad)}</td><td style="text-align: right;">${money(h.costoProyectado)}</td><td style="text-align: right;">${money(h.ahorroAnual)}</td></tr>`).join("")
       : '<tr><td colspan="6" style="text-align:center; font-style:italic; color:#777; padding:8px;">Sin hijos incluidos en el análisis educativo.</td></tr>'
     }
             </tbody>
@@ -333,8 +379,6 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
              </div>
         </div>
         <div style="text-align:right; font-weight:bold; margin-top:5px;">TOTAL GASTOS: ${money(totales.gastosTotales)}</div>
-        
-        </div>
         
         <div class="total-box">CAPACIDAD DE AHORRO MENSUAL: ${money(capacidadAhorroReal)}</div>
 
@@ -423,8 +467,22 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
       `;
   }
 
-  html += `
-        <div class="disclaimer">Documento generado el ${today}. Uso informativo.</div>
+  html += type === "asesor"
+    ? `
+        <div class="confidential-footer">
+          Uso interno confidencial · Generado por: ${advisorIdentity} · ${escapeHtml(generatedAt)}. Prohibida su distribución no autorizada.
+        </div>
+        </div>
+        </div>
+      </body>
+    </html>
+  `
+    : `
+        <div class="disclaimer">
+          Documento informativo elaborado${advisorNameRaw ? ` por ${escapeHtml(advisorNameRaw)}` : ""} el ${escapeHtml(today)} (${escapeHtml(generatedAt)}).
+        </div>
+        </div>
+        </div>
       </body>
     </html>
   `;
@@ -441,7 +499,13 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
       element.innerHTML = html;
       document.body.appendChild(element);
 
-      html2pdf()
+      const cleanupElement = () => {
+        if (element.parentNode) {
+          document.body.removeChild(element);
+        }
+      };
+
+      const savePromise = html2pdf()
         .set({
           margin: 10,
           filename: safeFileName,
@@ -450,10 +514,13 @@ export const generatePDF = async (data: any, type: "cliente" | "asesor") => {
           jsPDF: { unit: 'mm', format: 'letter', orientation: 'portrait' }
         })
         .from(element)
-        .save()
-        .then(() => {
-          document.body.removeChild(element);
-        });
+        .save();
+
+      if (savePromise && typeof savePromise.then === "function") {
+        savePromise.then(cleanupElement, cleanupElement);
+      } else {
+        cleanupElement();
+      }
     } else {
       const { uri } = await Print.printToFileAsync({ html });
       const baseDir = (FileSystem as any).cacheDirectory || (FileSystem as any).documentDirectory || "";

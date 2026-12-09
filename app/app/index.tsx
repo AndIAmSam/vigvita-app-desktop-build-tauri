@@ -6,6 +6,19 @@ import {
 import { useRouter } from 'expo-router';
 import { FontAwesome } from '@expo/vector-icons';
 import { useFinancialData } from '../context/FinancialContext';
+import {
+    PRIVACY_POLICY_URL,
+    TERMS_AND_CONDITIONS_URL,
+    LEGAL_CONSENT_VERSION,
+} from '../constants/AppInfo';
+import {
+    LEGAL_CONSENT_REQUIRED_ERROR,
+    LegalConsentMap,
+    readLegalConsentMap,
+    isLegalConsentAcceptedInMap,
+    saveLegalConsentForUser,
+    openExternalUrl,
+} from '../utils/legalConsent';
 
 import { MovingBackground } from '../components/MovingBackground';
 import { BlurView } from 'expo-blur';
@@ -38,6 +51,31 @@ export default function LoginScreen() {
     const [loading, setLoading] = useState(false);
     const [errorMessage, setErrorMessage] = useState("");
     const [devModalVisible, setDevModalVisible] = useState(false);
+    const [acceptedLegal, setAcceptedLegal] = useState(false);
+
+    const consentMapRef = useRef<LegalConsentMap>(Object.create(null));
+    const consentSourceRef = useRef<'none' | 'remembered' | 'manual'>('none');
+    const manualConsentEmailRef = useRef("");
+    const emailRef = useRef("");
+
+    // Cargar aceptaciones legales previas guardadas localmente en este dispositivo
+    useEffect(() => {
+        let mounted = true;
+        readLegalConsentMap().then((map) => {
+            if (!mounted) return;
+            consentMapRef.current = map;
+            if (
+                consentSourceRef.current === 'none' &&
+                isLegalConsentAcceptedInMap(map, emailRef.current, LEGAL_CONSENT_VERSION)
+            ) {
+                consentSourceRef.current = 'remembered';
+                setAcceptedLegal(true);
+            }
+        });
+        return () => {
+            mounted = false;
+        };
+    }, []);
 
     // Animaciones
     const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -50,16 +88,69 @@ export default function LoginScreen() {
         ]).start();
     }, []);
 
+    const handleEmailChange = (text: string) => {
+        emailRef.current = text;
+        setEmail(text);
+        setErrorMessage("");
+
+        const normalized = text.trim().toLowerCase();
+        if (isLegalConsentAcceptedInMap(consentMapRef.current, normalized, LEGAL_CONSENT_VERSION)) {
+            consentSourceRef.current = 'remembered';
+            setAcceptedLegal(true);
+        } else if (consentSourceRef.current === 'remembered') {
+            consentSourceRef.current = 'none';
+            setAcceptedLegal(false);
+        } else if (
+            consentSourceRef.current === 'manual' &&
+            manualConsentEmailRef.current.includes('@') &&
+            !normalized
+        ) {
+            consentSourceRef.current = 'none';
+            manualConsentEmailRef.current = "";
+            setAcceptedLegal(false);
+        }
+    };
+
+    const toggleLegalConsent = () => {
+        if (loading) return;
+        setAcceptedLegal((prev) => {
+            const next = !prev;
+            if (next) {
+                consentSourceRef.current = 'manual';
+                manualConsentEmailRef.current = emailRef.current.trim().toLowerCase();
+            } else {
+                consentSourceRef.current = 'none';
+                manualConsentEmailRef.current = "";
+            }
+            return next;
+        });
+        setErrorMessage("");
+    };
+
+    const handleOpenPrivacyPolicy = () => {
+        openExternalUrl(PRIVACY_POLICY_URL);
+    };
+
+    const handleOpenTermsAndConditions = () => {
+        openExternalUrl(TERMS_AND_CONDITIONS_URL);
+    };
+
     const handleLogin = async () => {
         setErrorMessage("");
         if (!email.trim() || !password.trim()) {
             setErrorMessage("Por favor ingresa tus credenciales.");
             return;
         }
+        if (!acceptedLegal) {
+            setErrorMessage(LEGAL_CONSENT_REQUIRED_ERROR);
+            return;
+        }
         setLoading(true);
-        const result = await login(email.trim().toLowerCase(), password);
+        const normalizedEmail = email.trim().toLowerCase();
+        const result = await login(normalizedEmail, password);
         setLoading(false);
         if (result.success) {
+            await saveLegalConsentForUser(normalizedEmail, LEGAL_CONSENT_VERSION);
             router.replace('/(tabs)/8-tablero-demo');
         } else {
             switch (result.error) {
@@ -148,7 +239,7 @@ export default function LoginScreen() {
                                     placeholder="Correo Electrónico"
                                     placeholderTextColor="#9ca3af"
                                     value={email}
-                                    onChangeText={(text) => { setEmail(text); setErrorMessage(""); }}
+                                    onChangeText={handleEmailChange}
                                     autoCapitalize="none"
                                     keyboardType="email-address"
                                 />
@@ -164,6 +255,41 @@ export default function LoginScreen() {
                                     onChangeText={(text) => { setPassword(text); setErrorMessage(""); }}
                                     secureTextEntry
                                 />
+                            </View>
+
+                            <View style={styles.legalConsentContainer}>
+                                <TouchableOpacity
+                                    testID="legal-consent-checkbox"
+                                    style={[styles.checkboxBox, acceptedLegal && styles.checkboxBoxChecked]}
+                                    onPress={toggleLegalConsent}
+                                    disabled={loading}
+                                    activeOpacity={0.7}
+                                    accessibilityRole="checkbox"
+                                    accessibilityState={{ checked: acceptedLegal }}
+                                    accessibilityLabel="He leído y acepto el Aviso de Privacidad y los Términos y Condiciones."
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                >
+                                    {acceptedLegal && <FontAwesome name="check" size={12} color="#fff" />}
+                                </TouchableOpacity>
+                                <Text style={styles.legalConsentText}>
+                                    <Text onPress={toggleLegalConsent}>He leído y acepto el </Text>
+                                    <Text
+                                        style={styles.linkText}
+                                        accessibilityRole="link"
+                                        onPress={handleOpenPrivacyPolicy}
+                                    >
+                                        Aviso de Privacidad
+                                    </Text>
+                                    <Text onPress={toggleLegalConsent}> y los </Text>
+                                    <Text
+                                        style={styles.linkText}
+                                        accessibilityRole="link"
+                                        onPress={handleOpenTermsAndConditions}
+                                    >
+                                        Términos y Condiciones
+                                    </Text>
+                                    <Text onPress={toggleLegalConsent}>.</Text>
+                                </Text>
                             </View>
 
                             <TouchableOpacity
@@ -222,35 +348,37 @@ export default function LoginScreen() {
                 </View>
             </KeyboardAvoidingView>
 
-            {/* MODAL DEV MODE */}
-            <Modal visible={devModalVisible} animationType="fade" transparent>
-                <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' }}>
-                    <View style={{ backgroundColor: '#fff', padding: 25, borderRadius: 20, width: '85%', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 10 }, shadowOpacity: 0.1, shadowRadius: 20, elevation: 10 }}>
-                        <FontAwesome name="code" size={36} color="#f59e0b" style={{ marginBottom: 15 }} />
-                        <Text style={{ fontSize: 20, fontWeight: '900', marginBottom: 5 }}>Modo Desarrollador</Text>
-                        <Text style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', marginBottom: 25 }}>Elige con qué rol deseas iniciar sesión localmente para pruebas.</Text>
+            {/* MODAL DEV MODE (estrictamente eliminado en builds de producción) */}
+            {__DEV__ && (
+                <Modal visible={devModalVisible} animationType="fade" transparent>
+                    <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' }}>
+                        <View style={{ backgroundColor: '#fff', padding: 25, borderRadius: 20, width: '85%', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 10 }, shadowOpacity: 0.1, shadowRadius: 20, elevation: 10 }}>
+                            <FontAwesome name="code" size={36} color="#f59e0b" style={{ marginBottom: 15 }} />
+                            <Text style={{ fontSize: 20, fontWeight: '900', marginBottom: 5 }}>Modo Desarrollador</Text>
+                            <Text style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', marginBottom: 25 }}>Elige con qué rol deseas iniciar sesión localmente para pruebas.</Text>
 
-                        <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 12, backgroundColor: '#2665ad' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('lider'); router.replace('/(tabs)/8-tablero-demo'); }}>
-                            <FontAwesome name="star" size={14} color="#fff" style={{ marginRight: 8 }} />
-                            <Text style={styles.loginButtonText}>Líder de Equipo</Text>
-                        </TouchableOpacity>
+                            <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 12, backgroundColor: '#2665ad' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('lider'); router.replace('/(tabs)/8-tablero-demo'); }}>
+                                <FontAwesome name="star" size={14} color="#fff" style={{ marginRight: 8 }} />
+                                <Text style={styles.loginButtonText}>Líder de Equipo</Text>
+                            </TouchableOpacity>
 
-                        <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 12, backgroundColor: '#0e8ece' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('asesor'); router.replace('/(tabs)/8-tablero-demo'); }}>
-                            <FontAwesome name="user" size={14} color="#fff" style={{ marginRight: 8 }} />
-                            <Text style={styles.loginButtonText}>Asesor Normal</Text>
-                        </TouchableOpacity>
+                            <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 12, backgroundColor: '#0e8ece' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('asesor'); router.replace('/(tabs)/8-tablero-demo'); }}>
+                                <FontAwesome name="user" size={14} color="#fff" style={{ marginRight: 8 }} />
+                                <Text style={styles.loginButtonText}>Asesor Normal</Text>
+                            </TouchableOpacity>
 
-                        <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 25, backgroundColor: '#e11d48' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('training'); router.replace('/(tabs)/8-tablero-demo'); }}>
-                            <FontAwesome name="graduation-cap" size={14} color="#fff" style={{ marginRight: 8 }} />
-                            <Text style={styles.loginButtonText}>Asesor en Capacitación</Text>
-                        </TouchableOpacity>
+                            <TouchableOpacity style={[styles.loginButton, { width: '100%', marginBottom: 25, backgroundColor: '#e11d48' }]} onPress={async () => { setDevModalVisible(false); await bypassLoginForDev('training'); router.replace('/(tabs)/8-tablero-demo'); }}>
+                                <FontAwesome name="graduation-cap" size={14} color="#fff" style={{ marginRight: 8 }} />
+                                <Text style={styles.loginButtonText}>Asesor en Capacitación</Text>
+                            </TouchableOpacity>
 
-                        <TouchableOpacity onPress={() => setDevModalVisible(false)} style={{ padding: 10 }}>
-                            <Text style={{ color: '#6b7280', fontWeight: 'bold' }}>Cancelar</Text>
-                        </TouchableOpacity>
+                            <TouchableOpacity onPress={() => setDevModalVisible(false)} style={{ padding: 10 }}>
+                                <Text style={{ color: '#6b7280', fontWeight: 'bold' }}>Cancelar</Text>
+                            </TouchableOpacity>
+                        </View>
                     </View>
-                </View>
-            </Modal>
+                </Modal>
+            )}
         </View>
     );
 }
@@ -327,6 +455,35 @@ const styles = StyleSheet.create({
     disclaimerContainer: { marginTop: 25, paddingHorizontal: 5 },
     disclaimerText: { fontSize: 11, color: COLORS.textoGris, textAlign: 'center', lineHeight: 16 },
     linkText: { color: COLORS.azul1, fontWeight: '600', textDecorationLine: 'underline' },
+    legalConsentContainer: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        marginTop: 2,
+        marginBottom: 12,
+        paddingHorizontal: 2,
+        gap: 10,
+    },
+    checkboxBox: {
+        width: 20,
+        height: 20,
+        borderRadius: 6,
+        borderWidth: 1.5,
+        borderColor: '#9ca3af',
+        backgroundColor: '#ffffff',
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginTop: 1,
+    },
+    checkboxBoxChecked: {
+        backgroundColor: COLORS.azul1,
+        borderColor: COLORS.azul1,
+    },
+    legalConsentText: {
+        flex: 1,
+        fontSize: 12,
+        color: COLORS.textoGris,
+        lineHeight: 18,
+    },
 
     // Footer
     footerInnerBlock: {

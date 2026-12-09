@@ -211,7 +211,9 @@ export const FIXTURES = {
   SESSION: (advisor = DEFAULT_ADVISOR) => ({
     user: advisor,
     loginTime: Date.now(),
-    sessionVersion: 2,
+    lastSeenAt: Date.now(),
+    accessExpiresAt: null,
+    sessionVersion: 3,
   }),
 
   /** A fully populated client data snapshot (Spanish/local format) */

@@ -262,7 +262,8 @@ describe('Advanced Client Operations', () => {
           isLider: false,
         },
         loginTime: Date.now(),
-        sessionVersion: 2,
+        lastSeenAt: Date.now(),
+        sessionVersion: 3,
       })
     );
 

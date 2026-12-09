@@ -30,7 +30,7 @@ export default function TableroCopiaScreen() {
     const {
         advisor, logout, showAlert,
         nombreCliente, guardarProspecto, listaClientes, cargarProspecto, borrarCliente, nuevoAnalisis, actualizarEstadoProspecto,
-        importarRespaldo, forceSync, syncStatus, currentClientId, currentServerId, cita,
+        forceSync, syncStatus, currentClientId, currentServerId, cita,
         listaNube, isFetchingCloud, fetchSincronizadosNube,
         isLider, isAdmin, equipoLider, verificarLider, asesorSeleccionadoGlobal, setAsesorSeleccionadoGlobal,
         actualizarAcompanamiento, actualizarAsesorProspecto
@@ -108,29 +108,6 @@ export default function TableroCopiaScreen() {
             Animated.spring(slideAnim, { toValue: 0, friction: 6, useNativeDriver: Platform.OS !== 'web' })
         ]).start();
     }, []);
-
-    // --- CHECK TESTER ROLE (WHITELIST) ---
-    const isTester = useMemo(() => {
-        if (!advisor) return false;
-        const emailBase = advisor.email?.toLowerCase().trim() || "";
-        const nameBase = advisor.nombre?.toLowerCase().trim() || "";
-
-        const validEmails = [
-            "g",
-            "c",
-            "c",
-            "a"
-        ];
-
-        const validNames = [
-            "gu",
-            "c",
-            "c",
-            "h"
-        ];
-
-        return validEmails.includes(emailBase) || validNames.includes(nameBase);
-    }, [advisor]);
 
     // --- FILTRADO INTELIGENTE (LA CLAVE DEL REQUERIMIENTO) ---
     const filteredClients = useMemo(() => {
@@ -219,79 +196,6 @@ export default function TableroCopiaScreen() {
     useEffect(() => { setCurrentRefPage(1); }, [searchRefText]);
 
     // --- HANDLERS ---
-    const handleExportBackup = () => {
-        try {
-            const fecha = new Date().toISOString().split('T')[0];
-            const filename = `respaldo_vigvita_${fecha}.json`;
-            const jsonString = JSON.stringify(listaClientes, null, 2);
-
-            if (Platform.OS === 'web') {
-                const blob = new Blob([jsonString], { type: "application/json" });
-                const url = URL.createObjectURL(blob);
-                const link = document.createElement("a");
-                link.href = url;
-                link.download = filename;
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
-                URL.revokeObjectURL(url);
-            } else {
-                showAlert(`Exportación no soportada en móvil nativo en esta versión.\nLongitud: ${jsonString.length} caracteres.`);
-            }
-        } catch (error) {
-            console.error("Error al exportar:", error);
-            showAlert("No se pudo exportar el respaldo.");
-        }
-    };
-
-    const handleImportBackup = () => {
-        try {
-            if (Platform.OS === 'web') {
-                const input = document.createElement('input');
-                input.type = 'file';
-                input.accept = '.json';
-                input.style.display = 'none';
-
-                // ES CLAVE AGREGARLO AL DOM PARA QUE EL NAVEGADOR NO LO DESTRUYA ANTES DE SELECCIONAR
-                document.body.appendChild(input);
-
-                input.onchange = (e: any) => {
-                    const file = e.target.files[0];
-                    if (!file) {
-                        document.body.removeChild(input);
-                        return;
-                    }
-
-                    const reader = new FileReader();
-                    reader.onload = async (event) => {
-                        try {
-                            const result = event.target?.result;
-                            if (typeof result === 'string') {
-                                const response = await importarRespaldo(result);
-                                if (response.success) {
-                                    showAlert(`${response.msg} (${response.agregados} nuevos/actualizados)`);
-                                } else {
-                                    showAlert(response.msg);
-                                }
-                            }
-                        } catch (err) {
-                            showAlert("Hubo un error al leer el archivo.");
-                        } finally {
-                            document.body.removeChild(input);
-                        }
-                    };
-                    reader.readAsText(file);
-                };
-                input.click();
-            } else {
-                showAlert("Importación de archivos actualmente solo está soportada en Web/Escritorio.");
-            }
-        } catch (error) {
-            console.error("Error importando:", error);
-            showAlert("No se pudo iniciar la importación.");
-        }
-    };
-
     const confirmarAccion = (mensaje: string, accion: () => void) => {
         if (Platform.OS === 'web') {
             setConfirmMessage(mensaje);
@@ -595,18 +499,6 @@ export default function TableroCopiaScreen() {
                                             {isFetchingCloud ? "Cargando..." : "Obtener mis ADNs"}
                                         </Text>
                                     </TouchableOpacity>
-                                )}
-                                {isTester && (
-                                    <>
-                                        <TouchableOpacity style={[styles.exportBtn, { marginLeft: 10 }]} onPress={handleExportBackup}>
-                                            <FontAwesome name="download" size={14} color="#fff" />
-                                            <Text style={styles.exportBtnText}>Respaldo</Text>
-                                        </TouchableOpacity>
-                                        <TouchableOpacity style={[styles.exportBtn, { backgroundColor: COLORS.verde, marginLeft: 10 }]} onPress={handleImportBackup}>
-                                            <FontAwesome name="upload" size={14} color="#fff" />
-                                            <Text style={styles.exportBtnText}>Cargar</Text>
-                                        </TouchableOpacity>
-                                    </>
                                 )}
                             </View>
 

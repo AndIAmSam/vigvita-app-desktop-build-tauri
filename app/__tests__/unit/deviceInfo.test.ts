@@ -12,6 +12,7 @@ import {
   MAX_DEVICE_NAME_CHARS,
   MAX_OS_CHARS,
   isValidDeviceToken,
+  isValidSemverVersion,
   normalizeAccountKey,
   getDeviceTokenForUser,
   saveDeviceTokenForUser,
@@ -436,6 +437,26 @@ describe('Device Info & Per-Account Device Token (API Desktop v19)', () => {
       expect(meta.app_version.length).toBeLessThanOrEqual(MAX_APP_VERSION_CHARS);
       expect(meta.os.length).toBeGreaterThan(0);
       expect(meta.os.length).toBeLessThanOrEqual(MAX_OS_CHARS);
+    });
+
+    it('API v20 — getAppVersion cumple SemVer 2.0 estricto sin prefijo "v" y <= 32 chars (1.3.17)', () => {
+      const ver = getAppVersion();
+      expect(ver).toBe('1.3.17');
+      expect(ver.startsWith('v')).toBe(false);
+      expect(isValidSemverVersion(ver)).toBe(true);
+      expect(isValidSemverVersion('0.0.1')).toBe(true);
+      expect(isValidSemverVersion('1.3.17-beta.1')).toBe(true);
+      expect(isValidSemverVersion('1.3.17-beta.1+5')).toBe(true);
+      expect(isValidSemverVersion('1.3.17+build.001')).toBe(true);
+      // Casos inválidos según SemVer 2.0 y API v20
+      expect(isValidSemverVersion('v1.3.17')).toBe(false);
+      expect(isValidSemverVersion('01.3.17')).toBe(false);
+      expect(isValidSemverVersion('1.3')).toBe(false);
+      expect(isValidSemverVersion('1.3.17-')).toBe(false);
+      expect(isValidSemverVersion('1.3.17-..')).toBe(false);
+      expect(isValidSemverVersion('1.3.17+.')).toBe(false);
+      expect(isValidSemverVersion('1.3.17-' + 'a'.repeat(30))).toBe(false);
+      expect(isValidSemverVersion(null)).toBe(false);
     });
   });
 });

@@ -684,7 +684,8 @@ describe('Sync Engine — forceSync', () => {
 
     expect(postUrls).toHaveLength(0);
     expect(result!).toContain('No hay sesión activa');
-    expect(ctx.listaClientes.find((c: any) => c.id === 'unauth-1')).toBeDefined();
+    // Seguridad: sin sesión válida, nunca se cargan prospectos locales en memoria
+    expect(ctx.listaClientes).toHaveLength(0);
   });
 
   it('Sin deadlock tras fallo de auth (404 text/plain) y relogin: forceSync y auto-sync post-login funcionan', async () => {

@@ -15,19 +15,26 @@ const STORAGE_KEY = 'vigadn_app_logs';
 const MAX_LOGS = 1000; // Mantenemos los últimos 1000 eventos para no llenar la memoria
 
 /**
- * Redacta credenciales sensibles (tokens Bearer JWT u opacos, contraseñas, campos token
- * y device_token de API v19) de cualquier texto de diagnóstico antes de almacenarlo o enviarlo.
+ * Redacta credenciales sensibles (tokens Bearer JWT u opacos, contraseñas, campos token,
+ * device_token y parámetros firmados/temporales en URLs de descarga de API v20)
+ * de cualquier texto de diagnóstico antes de almacenarlo o enviarlo.
  */
 export const sanitizeDiagnosticText = (text: string): string => {
   if (!text) return "";
   return text
-    .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`]+/gi, 'Bearer [REDACTED]')
+    .replace(/Bearer\s+(?!\[REDACTED\])[^\s"',}\\`)\]>]+/gi, 'Bearer [REDACTED]')
+    .replace(
+      /((?:[?&]|&amp;|\\u0026)(?:t|token|sig|signature|X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|X-Goog-Signature|X-Goog-Credential)=)(?!\[REDACTED\])[^&\s"',}\\`)\]>]+/gi,
+      '$1[REDACTED]'
+    )
     .replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"[REDACTED]"')
     .replace(/\\"password\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"password\\":\\"[REDACTED]\\"')
     .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
     .replace(/\\"token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"token\\":\\"[REDACTED]\\"')
     .replace(/"device_token"\s*:\s*"[^"]*"/gi, '"device_token":"[REDACTED]"')
-    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"');
+    .replace(/\\"device_token\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"device_token\\":\\"[REDACTED]\\"')
+    .replace(/"offline_lease"\s*:\s*"[^"]*"/gi, '"offline_lease":"[REDACTED]"')
+    .replace(/\\"offline_lease\\"\s*:\s*\\"[^"\\]*\\"/gi, '\\"offline_lease\\":\\"[REDACTED]\\"');
 };
 
 class LoggerService {
@@ -89,10 +96,11 @@ class LoggerService {
   }
 
   private addLog(level: LogLevel, message: string, details?: any) {
+    const safeMessage = sanitizeDiagnosticText(String(message ?? ''));
     const entry: LogEntry = {
       timestamp: new Date().toISOString(),
       level,
-      message,
+      message: safeMessage,
       // Evitar serializar objetos gigantescos o componentes React
       details: details ? this.sanitizeDetails(details) : undefined,
     };

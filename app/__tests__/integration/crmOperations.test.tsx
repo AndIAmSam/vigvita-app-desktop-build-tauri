@@ -340,48 +340,4 @@ describe('CRM Operations — Guardar, Cargar, Borrar', () => {
     expect(ctx.perfil.telefono).toBe('222-BBB');
     expect(ctx.activos.ahorros).toBe('200');
   });
-
-  // --- IMPORTAR RESPALDO ---
-  it('importarRespaldo con datos válidos agrega clientes', async () => {
-    const backupData = JSON.stringify([
-      { id: 'backup-1', nombre: 'Importado 1', fechaCreacion: '01/01/2026', sincronizado: true, data: {} },
-      { id: 'backup-2', nombre: 'Importado 2', fechaCreacion: '02/01/2026', sincronizado: true, data: {} },
-    ]);
-
-    let result: any;
-    await act(async () => {
-      result = await ctx.importarRespaldo(backupData);
-    });
-    await act(async () => { jest.runAllTimers(); });
-
-    expect(result.success).toBe(true);
-    expect(result.agregados).toBe(2);
-    expect(ctx.listaClientes).toHaveLength(2);
-  });
-
-  it('importarRespaldo con JSON inválido retorna error sin afectar lista', async () => {
-    // Add a client first
-    await act(async () => { ctx.setNombreCliente('Existente'); });
-    await act(async () => { await ctx.guardarProspecto(); });
-    await act(async () => { jest.runAllTimers(); });
-
-    let result: any;
-    await act(async () => {
-      result = await ctx.importarRespaldo('esto no es json {{{');
-    });
-
-    expect(result.success).toBe(false);
-    expect(ctx.listaClientes).toHaveLength(1); // Unchanged
-  });
-
-  it('importarRespaldo con array vacío retorna error', async () => {
-    let result: any;
-    await act(async () => {
-      result = await ctx.importarRespaldo('[]');
-    });
-
-    // Depends on implementation — empty array should have 0 valid clients
-    // It actually creates no clients because none pass the filter
-    expect(result.success).toBe(false);
-  });
 });

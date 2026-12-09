@@ -1,8 +1,8 @@
 /**
- * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v19.
+ * Cliente HTTP y parsers de respuestas alineados con VigADN Desktop API v20.
  *
  * Responsabilidades:
- * - Centralizar la URL base (todos los `/api/*` responden solo en https://panel.vigvita.com.mx).
+ * - Centralizar la URL base (todos los endpoints responden solo en https://panel.vigvita.com.mx).
  * - Manejar `429 Too Many Requests` (`text/plain`) con backoff exponencial + jitter y reintento.
  * - Configurar timeout de red mayor al `write: 10s` del servidor (y 65s específico para `/api/app-reports`).
  * - Distinguir fallos de autenticación (`404 text/plain` / `401`) de errores de negocio

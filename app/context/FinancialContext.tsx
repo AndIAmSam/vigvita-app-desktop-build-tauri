@@ -7,8 +7,6 @@ import React, {
   useRef,
 } from "react";
 import { Modal, View, Text, TouchableOpacity, StyleSheet, Alert, Platform, AppState } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import localforage from "localforage";
 import { Logger } from "../utils/logger";
 import { LISTA_UNIVERSIDADES, getCostoUniversidad } from "../constants/UniversityData";
 import {
@@ -30,6 +28,7 @@ import {
 import {
   saveDeviceTokenForUser,
   cleanupLegacyDeviceId,
+  getAppVersion,
   getLoginDevicePayload,
   getAppReportDeviceMetadata,
 } from "../utils/deviceInfo";
@@ -38,28 +37,42 @@ import {
   sendAppReportRequest,
   AppReportResult,
 } from "../utils/appReports";
+import {
+  appStorage,
+  secureStorage,
+  verifySessionWithTauri,
+  syncUpdaterSessionWithTauri,
+  clearUpdaterSessionWithTauri,
+  wipeNativeStorage,
+  getAccountStorageHash,
+  getPendingClientsKeyForAccount,
+  parseServerDateHeaderMs,
+  recordMonotonicTimestamp,
+  evaluateOfflineWindow,
+  CLIENTS_DB_OWNER_KEY,
+} from "../utils/secureBridge";
 
-const storage = {
-  getItem: async <T = string>(key: string): Promise<T | null> => {
-    if ((typeof Platform !== 'undefined' && Platform?.OS === 'web')) return localforage.getItem<T>(key);
-    const val = await AsyncStorage.getItem(key);
-    return (val as any) as T;
-  },
-  setItem: async (key: string, value: string): Promise<void> => {
-    if ((typeof Platform !== 'undefined' && Platform?.OS === 'web')) {
-      await localforage.setItem(key, value);
-      return;
-    }
-    await AsyncStorage.setItem(key, value);
-  },
-  removeItem: async (key: string): Promise<void> => {
-    if ((typeof Platform !== 'undefined' && Platform?.OS === 'web')) {
-      await localforage.removeItem(key);
-      return;
-    }
-    await AsyncStorage.removeItem(key);
-  }
-};
+const storage = appStorage;
+
+// Bypass DEV estrictamente aislado a entornos de desarrollo/pruebas (__DEV__ === true).
+// En compilaciones de producción, Metro reemplaza `__DEV__` por `false` y Terser elimina por completo las ramas DEV.
+const isDevModeAdvisor = (adv?: { id?: string; token?: string } | null): boolean =>
+  Boolean(__DEV__ && adv && adv.id === "DEV-MODE");
+
+const isForbiddenDevPayload = (adv?: { id?: string; token?: string } | null): boolean =>
+  Boolean(
+    !__DEV__ &&
+      adv &&
+      ((typeof adv.id === "string" && adv.id.toUpperCase().startsWith("DEV-")) ||
+        (typeof adv.token === "string" && adv.token.toLowerCase().startsWith("dev-")))
+  );
+
+// --- SEGURIDAD: CONTROL DE VERSIÓN DE SESIONES ---
+// Incrementar (+1) para forzar re-autenticación limpia de todas las sesiones previas.
+// v3: ventana offline máxima de 24h, protección anti-clock-rollback y persistencia de accessExpiresAt.
+export const APP_SESSION_VERSION = 3;
+
+export type LogoutReason = "manual" | "revoked" | "expired";
 
 // ==========================================
 // 1. DEFINICIÓN DE INTERFACES (ACTUALIZADAS)
@@ -81,7 +94,7 @@ export interface Advisor {
 }
 
 // Prefijos de redirección correspondientes a roles exclusivos de panel web
-// que NO están entre los 5 roles habilitados en POST /api/app-reports (API Desktop v19).
+// que NO están entre los 5 roles habilitados en POST /api/app-reports y GET /api/app-update (API Desktop v20).
 const DISALLOWED_APP_REPORT_REDIRECT_PREFIXES = [
   "/sysadmin",
   "/hr",
@@ -97,12 +110,35 @@ const isRedirectAllowedForAppReports = (
   isTrainingUser: boolean,
   isLeaderUser: boolean
 ): boolean => {
-  // SuperAdmin, TeamLeader, Advisor_Trainee y Training siempre están autorizados en v19
+  // SuperAdmin, TeamLeader, Advisor_Trainee y Training siempre están autorizados en v20
   if (isTrainingUser || isLeaderUser) return true;
   if (!redirectPath) return true;
   return !DISALLOWED_APP_REPORT_REDIRECT_PREFIXES.some(
     (prefix) => redirectPath === prefix || redirectPath.startsWith(`${prefix}/`)
   );
+};
+
+const isAdvisorAllowedForUpdater = (user?: Advisor | null): boolean => {
+  if (!user?.token) return false;
+  if (__DEV__ && isDevModeAdvisor(user)) return false;
+  if (isForbiddenDevPayload(user)) return false;
+  if (user.canSendReports === false) return false;
+  return isRedirectAllowedForAppReports(
+    typeof user.redirect === "string" ? user.redirect.trim().toLowerCase() : "",
+    user.training === true,
+    user.isLider === true
+  );
+};
+
+const syncTauriUpdaterForAdvisor = (user?: Advisor | null): void => {
+  if (user && isAdvisorAllowedForUpdater(user)) {
+    syncUpdaterSessionWithTauri({
+      token: user.token,
+      currentVersion: getAppVersion(),
+    }).catch(() => {});
+  } else {
+    clearUpdaterSessionWithTauri().catch(() => {});
+  }
 };
 
 export interface Dependiente {
@@ -279,8 +315,8 @@ interface FinancialData {
     email: string,
     pass: string,
   ) => Promise<{ success: boolean; error?: string }>;
-  logout: () => Promise<void>;
-  validateSession: () => Promise<boolean>;
+  logout: (reason?: LogoutReason) => Promise<void>;
+  validateSession: (options?: { forceNetwork?: boolean }) => Promise<boolean>;
   isAuthenticated: boolean;
   bypassLoginForDev: (role?: 'lider' | 'admin' | 'asesor' | 'training') => Promise<void>;
   accessExpiresAt: string | null;
@@ -303,7 +339,7 @@ interface FinancialData {
   lastSyncTime: string | null;
   isOnline: boolean; // Simulado
   toggleOnlineSimulation: () => void; // Para probar sin internet
-  forceSync: () => Promise<string>; // Devuelve el JSON para ver qué manda
+  forceSync: (overrideList?: ClienteGuardado[], skipCloudRefresh?: boolean) => Promise<string>;
 
   // NUEVO: Cloud Fetch
   currentServerId: string | null;
@@ -406,11 +442,6 @@ interface FinancialData {
     id: string,
     nuevoAsesor: { id: string; nombre: string } | null
   ) => Promise<void>;
-
-  // Respaldo
-  importarRespaldo: (
-    dataJson: string,
-  ) => Promise<{ success: boolean; msg: string; agregados?: number }>;
 
   // Modal Global
   showAlert: (msg: string) => void;
@@ -537,6 +568,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   const advisorsDirectoryRef = useRef<Record<string, string>>({});
   const adnAdvisorMapRef = useRef<Record<string, { id: string; nombre: string }>>({});
   const accessExpiresAtRef = useRef<string | null>(null);
+  const sessionLoginTimeRef = useRef<number | null>(null);
+  const sessionLastSeenAtRef = useRef<number | null>(null);
+  const serverClockOffsetMsRef = useRef<number>(0);
+  const lastOnlineValidatedAtRef = useRef<number>(0);
+  const validateInFlightRef = useRef<Promise<boolean> | null>(null);
   const [isSendingReport, setIsSendingReport] = useState(false);
   const isSendingReportRef = useRef(false);
 
@@ -731,9 +767,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
   // ELIMINADO: useEffect inicial duplicado que causaba Race Condition
 
-  // AUTO BACKUP DRAFT (Borrador Temporal)
+  // AUTO BACKUP DRAFT (Borrador Temporal — solo con sesión activa)
   useEffect(() => {
-    if (!isInitialized) return; // Solo autoguardamos una vez que la base de datos se cargó
+    if (!isInitialized || !advisor) return; // Nunca persistir borradores sin sesión autenticada
 
     // Ignorar guardado si el prospecto está completamente en blanco (ej. justo después de "Nuevo Análisis" o al arrancar por 1ra vez)
     if (!currentClientId && !nombreCliente.trim() && !perfil.telefono.trim() && !perfil.ocupacion.trim()) {
@@ -769,6 +805,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
   }, [
     isInitialized,
+    advisor,
     currentClientId,
     asesorSeleccionadoGlobal,
     nombreCliente,
@@ -831,7 +868,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       isOnline &&
       curAdvisor?.token &&
       !curAdvisor.training &&
-      curAdvisor.id !== "DEV-MODE"
+      (!__DEV__ || !isDevModeAdvisor(curAdvisor))
     ) {
       setListaClientes((currentList) => {
         const hayPendientes = currentList.some((c) => !c.sincronizado);
@@ -854,7 +891,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         isOnline &&
         advisor?.token &&
         !advisor.training &&
-        advisor.id !== "DEV-MODE"
+        (!__DEV__ || !isDevModeAdvisor(advisor))
       ) {
         const hayPendientes = listaClientesRef.current.some((c) => !c.sincronizado);
         if (hayPendientes) {
@@ -876,7 +913,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       isOnline &&
       advisor?.token &&
       !advisor.training &&
-      advisor.id !== "DEV-MODE"
+      (!__DEV__ || !isDevModeAdvisor(advisor))
     ) {
       const hayPendientes = listaClientesRef.current.some((c) => !c.sincronizado);
       if (hayPendientes) {
@@ -1531,8 +1568,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       return "ℹ️ Modo Capacitación: El ADN se ha guardado en tu memoria local exitosamente. No se sincronizará a la nube para no alterar las métricas reales.";
     }
 
-    // DEV MODE BYPASS: Evitar auto-sincronización y logouts forzados por token falso
-    if (activeAdvisor?.id === "DEV-MODE") {
+    // DEV MODE BYPASS (eliminado por completo en compilaciones de producción)
+    if (__DEV__ && isDevModeAdvisor(activeAdvisor)) {
       setSyncStatus("synced");
       return "✅ DEV-MODE: Guardado sólo local. Sincronización saltada.";
     }
@@ -1668,10 +1705,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
             returnedUuids = [];
           }
 
-          Logger.info(`[VERBOSE] Respuesta del servidor 201`, {
+          Logger.info(`Respuesta del servidor 201`, {
             status: response.status,
-            bodyRespuesta: respuestaCrudaServidor,
-            payloadEnviado: payload,
+            clientesEnviados: chunkEntries.length,
+            uuidsRecibidos: returnedUuids.length,
           });
 
           // --- Mapeo de UUIDs alineado a v16 ---
@@ -1824,15 +1861,14 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         // --- Respuesta NO 201: leer cuerpo y clasificar según API v16 ---
         const bodyInfo = await safeReadResponseBody(response);
 
-        // 1. Fallo real de autenticación/permiso (401 o 404 text/plain) → logout
+        // 1. Fallo real de autenticación/permiso (401 o 404 text/plain) → logout por revocación
         if (isProfilesNewAuthFailure(response.status, bodyInfo.contentType, bodyInfo.json)) {
           console.warn("🔒 SESIÓN DECLINADA DURANTE SINCRONIZACIÓN: Usuario eliminado o token inválido.");
           Logger.warn(`Sincronización rechazada (Sesión inválida)`, {
             status: response.status,
             contentType: bodyInfo.contentType,
-            body: bodyInfo.text.substring(0, 300),
           });
-          await logout();
+          await logout("revoked");
           return "ERROR: Sesión Inválida. Su acceso ha sido revocado y la sesión cerrada.";
         }
 
@@ -1943,22 +1979,20 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                   });
                 }
 
-                Logger.info(`[VERBOSE] Rescue Mode: Prospecto sincronizado`, {
-                  nombre: cliente.nombre,
+                Logger.info(`Rescue Mode: Prospecto sincronizado`, {
+                  clienteId: cliente.id,
                   uuid: effectiveUuid,
-                  bodyRespuesta: respuestaCrudaRescate,
-                  payloadEnviado: singlePayload,
+                  status: 201,
                 });
               } else {
                 const sBodyInfo = await safeReadResponseBody(sRes);
                 if (isProfilesNewAuthFailure(sRes.status, sBodyInfo.contentType, sBodyInfo.json)) {
                   Logger.warn(`Sincronización rechazada en Rescue Mode (Sesión inválida)`, {
-                    nombre: cliente.nombre,
+                    clienteId: cliente.id,
                     status: sRes.status,
                     contentType: sBodyInfo.contentType,
-                    body: sBodyInfo.text.substring(0, 300),
                   });
-                  await logout();
+                  await logout("revoked");
                   return "ERROR: Sesión Inválida. Su acceso ha sido revocado y la sesión cerrada.";
                 }
 
@@ -1981,12 +2015,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                   `[SYNC-RESCUE] ❌ "${cliente.nombre}" falló individualmente: ${sRes.status} — ${sBodyInfo.text}`
                 );
                 Logger.error(`Rescue Mode: Prospecto falló`, {
-                  nombre: cliente.nombre,
+                  clienteId: cliente.id,
                   status: sRes.status,
                   contentType: sBodyInfo.contentType,
-                  body: sBodyInfo.text,
+                  errorCode: sBodyInfo.json?.error || null,
                   advisorIdEnviado: entry.resolvedAdvisorId || null,
-                  payloadEnviado: singlePayload,
                 });
               }
             } catch (e) {
@@ -2077,8 +2110,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         Logger.error(`Fallo de sincronización general`, {
           status: response.status,
           contentType: bodyInfo.contentType,
-          body: bodyInfo.text,
-          payloadEnviado: payload,
+          errorCode: bodyInfo.json?.error || null,
+          clientesEnLote: chunkEntries.length,
         });
         return "ERROR: Fallo al crear perfiles en el servidor.";
       }
@@ -2109,8 +2142,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       }
 
       if (syncedSuccessIds.size > 0 || retainedAssignedIds.size > 0 || updatedAdvisorsMap.size > 0) {
-        setListaClientes((prev) => {
-          const listaActualizada = prev
+        const applySyncUpdate = (prev: ClienteGuardado[]) =>
+          prev
             .filter((c) => !syncedSuccessIds.has(c.id))
             .map((c) => {
               const assignedUuid = retainedAssignedIds.get(c.id);
@@ -2125,9 +2158,13 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               return c;
             });
 
-          listaClientesRef.current = listaActualizada;
-          storage.setItem("clientes_db", JSON.stringify(listaActualizada)).catch(console.error);
-          return listaActualizada;
+        const nextLocalList = applySyncUpdate(listaClientesRef.current);
+        listaClientesRef.current = nextLocalList;
+        await storage.setItem("clientes_db", JSON.stringify(nextLocalList)).catch(console.error);
+        setListaClientes((prev) => {
+          const updated = applySyncUpdate(prev);
+          listaClientesRef.current = updated;
+          return updated;
         });
       }
 
@@ -2224,7 +2261,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           status: response.status,
           url: "/api/profiles",
         });
-        await logout();
+        await logout("revoked");
         return;
       }
 
@@ -2422,132 +2459,358 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const toggleOnlineSimulation = () => {
+    if (!__DEV__) return;
     setIsOnline((prev) => !prev);
   };
 
+  // --- HELPER: Limpieza completa del formulario activo en memoria ---
+  const resetWorkingFormState = () => {
+    updateCurrentClientId(null);
+    updateCurrentServerId(null);
+    setAsesorSeleccionadoGlobal(null);
+    setNombreCliente("");
+    setPerfil(initialPerfil);
+    setHijos([]);
+    setJubilacion(initialJubilacion);
+    setActivos(initialActivos);
+    setPasivos(initialPasivos);
+    setSeguros(initialSeguros);
+    setIngresos(initialIngresos);
+    setGastosBasicos(initialGastosBasicos);
+    setGastosVariables(initialGastosVariables);
+    setFallecimiento(initialFallecimiento);
+    setDetalle(initialDetalle);
+    setCita(initialCita);
+    setReferidos([]);
+    setNotas("");
+    setPiramideLevels([...INITIAL_PIRAMIDE_LEVELS]);
+    setPendingDraftAlert(false);
+  };
 
-  // --- SEGURIDAD: CONTROL DE VERSIÓN DE SESIONES ---
-  // Cambia este número (+1) cuando necesites expulsar forzosamente a TODOS los usuarios (deslogueo masivo al actualizar).
-  const APP_SESSION_VERSION = 2;
+  // --- HELPER: Persistencia endurecida de sesión (ventana 24h + reloj monotónico + accessExpiresAt) ---
+  const persistSessionSnapshot = async (
+    user: Advisor,
+    loginTime: number,
+    lastSeenAt: number,
+    expiresAt: string | null,
+    options?: { serverClockOffsetMs?: number; resetClockBaseline?: boolean }
+  ) => {
+    const safeLastSeen = Math.max(loginTime, lastSeenAt);
+    sessionLoginTimeRef.current = loginTime;
+    sessionLastSeenAtRef.current = safeLastSeen;
+    if (typeof options?.serverClockOffsetMs === "number" && Number.isFinite(options.serverClockOffsetMs)) {
+      serverClockOffsetMsRef.current = options.serverClockOffsetMs;
+    }
 
-  // INIT (UNIFICADO Y CORREGIDO PARA EVITAR RACE CONDITION)
+    const sessionData = {
+      user,
+      loginTime,
+      lastSeenAt: safeLastSeen,
+      accessExpiresAt: expiresAt,
+      serverClockOffsetMs: serverClockOffsetMsRef.current,
+      sessionVersion: APP_SESSION_VERSION,
+    };
+
+    await secureStorage.setItem("advisor_session", JSON.stringify(sessionData));
+    await recordMonotonicTimestamp(safeLastSeen, options?.resetClockBaseline === true);
+  };
+
+  // --- HELPER: Purga local por cuenta ante revocación (403 en login o sesión revocada) ---
+  const purgeAccountPendingData = async (email?: string) => {
+    const pendingKey = getPendingClientsKeyForAccount(email);
+    const emailHash = getAccountStorageHash(email);
+    if (pendingKey) {
+      await storage.removeItem(pendingKey).catch(() => {});
+    }
+    try {
+      const currentOwner = await storage.getItem<string>(CLIENTS_DB_OWNER_KEY);
+      if (!currentOwner || (emailHash && currentOwner === emailHash)) {
+        await storage.removeItem("clientes_db").catch(() => {});
+        await storage.removeItem(CLIENTS_DB_OWNER_KEY).catch(() => {});
+      }
+    } catch {
+      await storage.removeItem("clientes_db").catch(() => {});
+      await storage.removeItem(CLIENTS_DB_OWNER_KEY).catch(() => {});
+    }
+  };
+
+  // --- HELPER: Purga integral de artefactos sensibles en disco ---
+  const purgeSensitiveStorage = async (
+    reason: LogoutReason,
+    activeAdvisor?: Advisor | null
+  ) => {
+    const activeEmail = activeAdvisor?.email;
+    const pendingKey = getPendingClientsKeyForAccount(activeEmail);
+
+    // 1. Siempre eliminar credenciales, cachés, archivo muerto, borradores y logs locales
+    await Promise.allSettled([
+      secureStorage.removeItem("advisor_session"),
+      storage.removeItem("clientes_archive_db"),
+      storage.removeItem("emergency_backup_v1"),
+      storage.removeItem("draft_prospect_v1"),
+      storage.removeItem("advisors_directory_cache"),
+      storage.removeItem("adn_advisor_map"),
+      Logger.clearLogs(),
+    ]);
+
+    advisorsDirectoryRef.current = {};
+    adnAdvisorMapRef.current = {};
+
+    // 2. Política diferenciada para `clientes_db`:
+    //    - Revocación confirmada (401/403/404, access_expires_at vencido o manipulación de reloj):
+    //      PURGA TOTAL (cero retención de cartera local).
+    //    - Logout manual o vencimiento rutinario de 24h offline (ej. fin de semana):
+    //      expulsar sesión y limpiar disco general, pero aislar únicamente prospectos no sincronizados
+    //      bajo clave de la cuenta (`clientes_pending_<hash>`) para evitar pérdida de citas en campo
+    //      de asesores activos. Si su cuenta está revocada, el siguiente login 403 los purga al instante.
+    if (reason === "revoked") {
+      await Promise.allSettled([
+        storage.removeItem("clientes_db"),
+        storage.removeItem(CLIENTS_DB_OWNER_KEY),
+        pendingKey ? storage.removeItem(pendingKey) : Promise.resolve(),
+      ]);
+    } else {
+      let unsyncedOnly: ClienteGuardado[] = [];
+      if (!activeAdvisor?.training) {
+        let sourceList = listaClientesRef.current;
+        if (sourceList.length === 0) {
+          try {
+            const [rawDb, storedOwner] = await Promise.all([
+              storage.getItem<string>("clientes_db"),
+              storage.getItem<string>(CLIENTS_DB_OWNER_KEY),
+            ]);
+            const emailHash = getAccountStorageHash(activeEmail);
+            if (rawDb && (!storedOwner || !emailHash || storedOwner === emailHash)) {
+              const parsedDb = JSON.parse(rawDb);
+              if (Array.isArray(parsedDb)) sourceList = parsedDb;
+            }
+          } catch {
+            sourceList = [];
+          }
+        }
+        unsyncedOnly = sourceList.filter((c) => c && !c.sincronizado);
+      }
+
+      await Promise.allSettled([
+        storage.removeItem("clientes_db"),
+        storage.removeItem(CLIENTS_DB_OWNER_KEY),
+      ]);
+      if (unsyncedOnly.length > 0 && pendingKey) {
+        await storage.setItem(pendingKey, JSON.stringify(unsyncedOnly)).catch(() => {});
+      } else if (pendingKey) {
+        await storage.removeItem(pendingKey).catch(() => {});
+      }
+    }
+
+    // 3. Limpiar memoria de clientes/estado y notificar limpieza nativa a Tauri (preservando device_tokens v19)
+    listaClientesRef.current = [];
+    setListaClientes([]);
+    await wipeNativeStorage({ preserveDeviceTokens: true }).catch(() => {});
+  };
+
+  // INIT (UNIFICADO, ENDURECIDO — VENTANA OFFLINE 24H + ANTI-CLOCK-ROLLBACK)
   useEffect(() => {
     const init = async () => {
       try {
-        // 0. API Desktop v19: limpiar clave obsoleta vigadn_device_id de v18 (si existiera)
+        // 0. API Desktop v19: limpiar clave obsoleta vigadn_device_id y backup legacy de migración
         await cleanupLegacyDeviceId().catch(() => {});
+        await storage.removeItem("emergency_backup_v1").catch(() => {});
 
-        // 1. Cargar Sesión
-        const storedSession = await storage.getItem<string>("advisor_session");
-
-        let validUser: any = null;
+        // 1. Cargar y validar sesión desde almacenamiento seguro
+        const storedSession = await secureStorage.getItem("advisor_session");
+        let authenticatedUser: Advisor | null = null;
 
         if (storedSession) {
-          const parsedSession = JSON.parse(storedSession);
+          let parsedSession: any = null;
+          try {
+            parsedSession = JSON.parse(storedSession);
+          } catch {
+            parsedSession = null;
+          }
 
-          // Compatibilidad: Si tiene la propiedad .user, es el formato moderno ({user, loginTime}). 
-          // Si no la tiene, asumimos que es el formato viejo (objeto plano con el token).
-          validUser = parsedSession.user ? parsedSession.user : parsedSession;
-          const loginTime = parsedSession.loginTime || Date.now(); // Fallback si era legacy
-          const sessionVersion = parsedSession.sessionVersion || 1; // Asumimos versión 1 si no lo traía
+          const candidateUser = parsedSession?.user ?? null;
+          const sessionVersion = parsedSession?.sessionVersion;
 
-          // Límite estricto de 7 días offline (7 * 24 * 60 * 60 * 1000 ms)
-          const MAX_OFFLINE_MS = 7 * 24 * 60 * 60 * 1000;
-
-          if (sessionVersion !== APP_SESSION_VERSION) {
-            console.warn(`Sesión antigua (v${sessionVersion}) detectada. Se requiere v${APP_SESSION_VERSION}. Forzando purga de credenciales.`);
-            await storage.removeItem("advisor_session");
-            // No seteamos el advisor, así que arrancan deslogueados.
-            // NOTA: No tocamos clientes_db para proteger datos de prospectos ingresados offline.
-          } else if (Date.now() - loginTime > MAX_OFFLINE_MS) {
-            console.warn("Sesión expirada tras 7 días sin validación online. Forzando relogin.");
-            await storage.removeItem("advisor_session");
-            // No seteamos el advisor, arranca deslogueado directo al Index.
+          // Rechazar sesiones corruptas, sin objeto `.user`, o con payload DEV-MODE inyectado en producción
+          if (!candidateUser || !candidateUser.token || isForbiddenDevPayload(candidateUser)) {
+            await purgeSensitiveStorage("revoked", candidateUser);
+          } else if (sessionVersion !== APP_SESSION_VERSION) {
+            console.warn(`Sesión antigua (v${sessionVersion ?? "legacy"}) detectada. Se requiere v${APP_SESSION_VERSION}. Forzando re-autenticación.`);
+            await secureStorage.removeItem("advisor_session");
+            await Promise.allSettled([
+              storage.removeItem("clientes_archive_db"),
+              storage.removeItem("draft_prospect_v1"),
+              storage.removeItem("advisors_directory_cache"),
+              storage.removeItem("adn_advisor_map"),
+            ]);
+          } else if (__DEV__ && isDevModeAdvisor(candidateUser)) {
+            // Solo permitido en __DEV__ === true
+            const now = Date.now();
+            sessionLoginTimeRef.current = now;
+            sessionLastSeenAtRef.current = now;
+            authenticatedUser = candidateUser;
           } else {
-            // La sesión sigue vigente offline temporalmente
-            if (validUser && validUser.token) {
+            // Evaluación estricta de ventana offline (24h máx) + detección de manipulación del reloj
+            const offlineEval = await evaluateOfflineWindow({
+              loginTime: parsedSession.loginTime,
+              sessionLastSeenAt: parsedSession.lastSeenAt,
+            });
+
+            const persistedOffsetMs =
+              typeof parsedSession.serverClockOffsetMs === "number" &&
+              Number.isFinite(parsedSession.serverClockOffsetMs)
+                ? parsedSession.serverClockOffsetMs
+                : 0;
+            const estimatedServerNow = Date.now() + persistedOffsetMs;
+
+            const persistedExpiresAt: string | null =
+              typeof parsedSession.accessExpiresAt === "string" && parsedSession.accessExpiresAt.trim()
+                ? parsedSession.accessExpiresAt
+                : null;
+            const isAccessCutoffPassed = Boolean(
+              persistedExpiresAt && new Date(persistedExpiresAt).getTime() <= estimatedServerNow
+            );
+
+            if (!offlineEval.valid || isAccessCutoffPassed) {
+              console.warn(
+                `Sesión invalidada en arranque (${isAccessCutoffPassed ? "access_expires_at" : offlineEval.reason}).`
+              );
+              const purgeReason: LogoutReason =
+                isAccessCutoffPassed || offlineEval.reason === "clock_rollback"
+                  ? "revoked"
+                  : "expired";
+              await purgeSensitiveStorage(purgeReason, candidateUser);
+            } else {
               // Limpiar nombres legacy derivados del email (antes del @)
-              const emailPrefix = validUser.email?.split("@")[0] || "";
-              if (validUser.nombre && validUser.nombre === emailPrefix) {
-                validUser.nombre = ""; // Era un nombre falso derivado del email
+              const emailPrefix = candidateUser.email?.split("@")[0] || "";
+              if (candidateUser.nombre && candidateUser.nombre === emailPrefix) {
+                candidateUser.nombre = "";
               }
-              advisorRef.current = validUser;
-              setAdvisor(validUser);
-              setUserName(validUser.nombre);
+              const now = Date.now();
+              sessionLoginTimeRef.current = parsedSession.loginTime;
+              sessionLastSeenAtRef.current = Math.max(now, offlineEval.lastKnownMs);
+              serverClockOffsetMsRef.current = persistedOffsetMs;
+              await recordMonotonicTimestamp(now);
+
+              if (persistedExpiresAt) {
+                accessExpiresAtRef.current = persistedExpiresAt;
+                setAccessExpiresAt(persistedExpiresAt);
+              }
+
+              authenticatedUser = candidateUser;
             }
           }
         }
-        // 2. Cargar DB Local y cachés de directorio de asesores (API v16)
-        const storedDB = await storage.getItem<string>("clientes_db");
-        if (storedDB) {
-          const parsedDB = JSON.parse(storedDB);
-          listaClientesRef.current = parsedDB;
-          setListaClientes(parsedDB);
-        }
 
-        try {
-          const storedDir = await storage.getItem<string>("advisors_directory_cache");
-          if (storedDir) advisorsDirectoryRef.current = JSON.parse(storedDir) || {};
-          const storedAdnMap = await storage.getItem<string>("adn_advisor_map");
-          if (storedAdnMap) adnAdvisorMapRef.current = JSON.parse(storedAdnMap) || {};
-        } catch (e) {
-          console.warn("Error cargando caché de directorio de asesores:", e);
-        }
+        if (authenticatedUser) {
+          advisorRef.current = authenticatedUser;
+          setAdvisor(authenticatedUser);
+          setUserName(authenticatedUser.nombre);
+          syncTauriUpdaterForAdvisor(authenticatedUser);
 
-        // 2b. RESPALDO DE EMERGENCIA (pre-migration snapshot)
-        // Se ejecuta UNA SOLA VEZ: la primera vez que la app corre con esta versión.
-        // Guarda una copia intacta de todos los prospectos locales ANTES de que
-        // la transición a la nube pueda purgar datos. Si el backup ya existe,
-        // no se toca. Eliminable en una versión futura cuando el backend sea estable.
-        if (storedDB) {
-          const backupExists = await storage.getItem("emergency_backup_v1");
-          if (!backupExists) {
-            await storage.setItem("emergency_backup_v1", storedDB);
-            console.log("[BACKUP] Respaldo de emergencia creado con éxito.");
-          }
-        }
-        // 3. Cargar Borrador (Draft Snapshot)
-        const storedDraft = await storage.getItem<string>("draft_prospect_v1");
-        if (storedDraft) {
+          // 2. Cargar DB Local aislada por cuenta y cachés de directorio (solo con sesión válida)
+          const accountHash = getAccountStorageHash(authenticatedUser.email);
+          const pendingKey = getPendingClientsKeyForAccount(authenticatedUser.email);
+          let loadedClients: ClienteGuardado[] = [];
+
           try {
-            const draftObj = JSON.parse(storedDraft);
+            const [storedDB, storedOwner, stashedPending] = await Promise.all([
+              storage.getItem<string>("clientes_db"),
+              storage.getItem<string>(CLIENTS_DB_OWNER_KEY),
+              pendingKey ? storage.getItem<string>(pendingKey) : Promise.resolve(null),
+            ]);
 
-            const isEmptyDraft = !draftObj.currentClientId &&
-              !(draftObj.nombreCliente?.trim()) &&
-              !(draftObj.perfil?.telefono?.trim()) &&
-              !(draftObj.perfil?.ocupacion?.trim());
-
-            if (isEmptyDraft) {
-              // Borrar basura residual
-              storage.removeItem("draft_prospect_v1");
-            } else {
-              if (draftObj.currentClientId !== undefined) updateCurrentClientId(draftObj.currentClientId);
-              if (draftObj.currentServerId !== undefined) updateCurrentServerId(draftObj.currentServerId);
-              if (draftObj.asesorSeleccionadoGlobal) setAsesorSeleccionadoGlobal(draftObj.asesorSeleccionadoGlobal);
-              if (draftObj.nombreCliente) setNombreCliente(draftObj.nombreCliente);
-              if (draftObj.perfil) setPerfil(draftObj.perfil);
-              if (draftObj.hijos) setHijos(draftObj.hijos);
-              if (draftObj.jubilacion) setJubilacion(draftObj.jubilacion);
-              if (draftObj.activos) setActivos(draftObj.activos);
-              if (draftObj.pasivos) setPasivos(draftObj.pasivos);
-              if (draftObj.seguros) setSeguros(draftObj.seguros);
-              if (draftObj.ingresos) setIngresos(draftObj.ingresos);
-              if (draftObj.gastosBasicos) setGastosBasicos(draftObj.gastosBasicos);
-              if (draftObj.gastosVariables) setGastosVariables(draftObj.gastosVariables);
-              if (draftObj.fallecimiento) setFallecimiento(draftObj.fallecimiento);
-              if (draftObj.detalle) setDetalle(draftObj.detalle);
-              if (draftObj.cita) setCita(draftObj.cita);
-              if (draftObj.referidos) setReferidos(draftObj.referidos);
-              if (draftObj.notas) setNotas(draftObj.notas);
-              if (Array.isArray(draftObj.piramideLevels) && draftObj.piramideLevels.length > 0) {
-                setPiramideLevels(draftObj.piramideLevels);
+            if (storedDB && (!storedOwner || !accountHash || storedOwner === accountHash)) {
+              const parsedDB = JSON.parse(storedDB);
+              if (Array.isArray(parsedDB)) {
+                loadedClients = parsedDB;
               }
+            }
 
-              // En vez de disparar el alert de inmediato, lo dejamos pendiente hasta que el usuario inicie sesión
-              setPendingDraftAlert(true);
+            if (stashedPending) {
+              const parsedStashed = JSON.parse(stashedPending);
+              if (Array.isArray(parsedStashed) && parsedStashed.length > 0) {
+                const existingIds = new Set(loadedClients.map((c) => c.id));
+                const merged = [
+                  ...loadedClients,
+                  ...parsedStashed.filter((c: any) => c && c.id && !existingIds.has(c.id)),
+                ];
+                loadedClients = merged;
+                await storage.setItem("clientes_db", JSON.stringify(merged));
+              }
+              if (pendingKey) {
+                await storage.removeItem(pendingKey).catch(() => {});
+              }
+            }
+
+            if (loadedClients.length > 0) {
+              listaClientesRef.current = loadedClients;
+              setListaClientes(loadedClients);
+            }
+            if (accountHash) {
+              await storage.setItem(CLIENTS_DB_OWNER_KEY, accountHash).catch(() => {});
             }
           } catch (e) {
-            console.error("Error parsing draft", e);
+            console.error("Error al cargar clientes locales:", e);
+          }
+
+          try {
+            const storedDir = await storage.getItem<string>("advisors_directory_cache");
+            if (storedDir) advisorsDirectoryRef.current = JSON.parse(storedDir) || {};
+            const storedAdnMap = await storage.getItem<string>("adn_advisor_map");
+            if (storedAdnMap) adnAdvisorMapRef.current = JSON.parse(storedAdnMap) || {};
+          } catch (e) {
+            console.warn("Error cargando caché de directorio de asesores:", e);
+          }
+
+          // 3. Cargar Borrador (Draft Snapshot) solo con sesión válida
+          const storedDraft = await storage.getItem<string>("draft_prospect_v1");
+          if (storedDraft) {
+            try {
+              const draftObj = JSON.parse(storedDraft);
+
+              const isEmptyDraft = !draftObj.currentClientId &&
+                !(draftObj.nombreCliente?.trim()) &&
+                !(draftObj.perfil?.telefono?.trim()) &&
+                !(draftObj.perfil?.ocupacion?.trim());
+
+              if (isEmptyDraft) {
+                storage.removeItem("draft_prospect_v1");
+              } else {
+                if (draftObj.currentClientId !== undefined) updateCurrentClientId(draftObj.currentClientId);
+                if (draftObj.currentServerId !== undefined) updateCurrentServerId(draftObj.currentServerId);
+                if (draftObj.asesorSeleccionadoGlobal) setAsesorSeleccionadoGlobal(draftObj.asesorSeleccionadoGlobal);
+                if (draftObj.nombreCliente) setNombreCliente(draftObj.nombreCliente);
+                if (draftObj.perfil) setPerfil(draftObj.perfil);
+                if (draftObj.hijos) setHijos(draftObj.hijos);
+                if (draftObj.jubilacion) setJubilacion(draftObj.jubilacion);
+                if (draftObj.activos) setActivos(draftObj.activos);
+                if (draftObj.pasivos) setPasivos(draftObj.pasivos);
+                if (draftObj.seguros) setSeguros(draftObj.seguros);
+                if (draftObj.ingresos) setIngresos(draftObj.ingresos);
+                if (draftObj.gastosBasicos) setGastosBasicos(draftObj.gastosBasicos);
+                if (draftObj.gastosVariables) setGastosVariables(draftObj.gastosVariables);
+                if (draftObj.fallecimiento) setFallecimiento(draftObj.fallecimiento);
+                if (draftObj.detalle) setDetalle(draftObj.detalle);
+                if (draftObj.cita) setCita(draftObj.cita);
+                if (draftObj.referidos) setReferidos(draftObj.referidos);
+                if (draftObj.notas) setNotas(draftObj.notas);
+                if (Array.isArray(draftObj.piramideLevels) && draftObj.piramideLevels.length > 0) {
+                  setPiramideLevels(draftObj.piramideLevels);
+                }
+
+                setPendingDraftAlert(true);
+              }
+            } catch (e) {
+              console.error("Error parsing draft", e);
+            }
+          }
+        } else {
+          // Sin sesión válida: nunca cargar PII en memoria, limpiar borrador residual y token del updater Tauri
+          clearUpdaterSessionWithTauri().catch(() => {});
+          const staleDraft = await storage.getItem<string>("draft_prospect_v1").catch(() => null);
+          if (staleDraft) {
+            await storage.removeItem("draft_prospect_v1").catch(() => {});
           }
         }
       } catch (e) {
@@ -2571,12 +2834,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
   // AUTO-FETCH: Al arrancar la app, si el usuario está autenticado y no es
   // de capacitación, traer automáticamente los prospectos de la nube.
-  // Esto limpia los remanentes locales sincronizados (purga segura dentro
-  // de fetchSincronizadosNube) y muestra la lista actualizada sin que el
-  // usuario tenga que presionar "Obtener mis ADNs" manualmente.
   useEffect(() => {
-    if (isInitialized && advisor && !advisor.training && advisor.id !== "DEV-MODE" && isOnline) {
-      // Retraso para no competir con la transición de pantallas al arrancar
+    if (isInitialized && advisor && !advisor.training && (!__DEV__ || !isDevModeAdvisor(advisor)) && isOnline) {
       const timer = setTimeout(() => {
         fetchSincronizadosNube();
       }, 2000);
@@ -2615,9 +2874,6 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     pass: string,
   ): Promise<{ success: boolean; error?: string }> => {
     try {
-      // API Desktop v19: ?api=true inyecta training/is_leader/device_token y habilita
-      // los campos de dispositivo (device_token por cuenta, device_name, os, app_version).
-      // Si la app no tiene un device_token guardado para este usuario, se omite.
       const devicePayload = await getLoginDevicePayload(email);
       const loginBody: Record<string, string> = {
         email,
@@ -2640,19 +2896,12 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         const data = await response.json();
 
         // API Desktop v19: guardar device_token emitido por el servidor por cuenta
-        // en el mismo almacenamiento que el token de sesión (sin exponerlo en estado, UI ni logs).
         if (typeof data.device_token === "string") {
           await saveDeviceTokenForUser(email, data.device_token);
         }
 
         Logger.info(`Login exitoso`, { email });
 
-        // API Desktop v19:
-        // - SuperAdmin: redirect `/admin/dashboard` (is_leader: true)
-        // - TeamLeader: redirect `/teamleader/home` (is_leader: true)
-        // - Advisor_Trainee: redirect `/trainee/calendar` (training: true)
-        // - Training: redirect `/training/home` (training: true)
-        // - Advisor: redirect estándar (ni training ni is_leader)
         const redirectPath =
           typeof data.redirect === "string" ? data.redirect.trim().toLowerCase() : "";
         const isTrainingUser = data.training === true;
@@ -2678,24 +2927,94 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           canSendReports: canSendReportsFlag,
         };
 
-        const sessionData = {
-          user: user,
-          loginTime: Date.now(),
-          sessionVersion: APP_SESSION_VERSION,
-        };
+        const now = Date.now();
+        const serverDateMs = parseServerDateHeaderMs(response.headers);
+        const computedOffsetMs = serverDateMs ? serverDateMs - now : 0;
 
+        // Restaurar únicamente prospectos pendientes pertenecientes a esta cuenta
+        const accountHash = getAccountStorageHash(email);
+        const pendingKey = getPendingClientsKeyForAccount(email);
+        let restoredClients: ClienteGuardado[] = [];
+        try {
+          const [existingDb, existingOwner, stashedPending] = await Promise.all([
+            storage.getItem<string>("clientes_db"),
+            storage.getItem<string>(CLIENTS_DB_OWNER_KEY),
+            pendingKey ? storage.getItem<string>(pendingKey) : Promise.resolve(null),
+          ]);
+
+          if (existingDb && (!existingOwner || !accountHash || existingOwner === accountHash)) {
+            const parsed = JSON.parse(existingDb);
+            if (Array.isArray(parsed)) restoredClients = parsed;
+          } else if (existingDb && existingOwner && accountHash && existingOwner !== accountHash) {
+            // Había datos locales de otra cuenta sin aislar: nunca exponerlos al nuevo usuario
+            await storage.removeItem("clientes_db").catch(() => {});
+          }
+
+          if (stashedPending) {
+            const parsedStashed = JSON.parse(stashedPending);
+            if (Array.isArray(parsedStashed) && parsedStashed.length > 0) {
+              const existingIds = new Set(restoredClients.map((c) => c.id));
+              restoredClients = [
+                ...restoredClients,
+                ...parsedStashed.filter((c: any) => c && c.id && !existingIds.has(c.id)),
+              ];
+            }
+            if (pendingKey) {
+              await storage.removeItem(pendingKey).catch(() => {});
+            }
+          }
+
+          listaClientesRef.current = restoredClients;
+          setListaClientes(restoredClients);
+          if (restoredClients.length > 0) {
+            await storage.setItem("clientes_db", JSON.stringify(restoredClients));
+          }
+          if (accountHash) {
+            await storage.setItem(CLIENTS_DB_OWNER_KEY, accountHash).catch(() => {});
+          }
+        } catch (e) {
+          console.warn("No se pudieron restaurar pendientes de la cuenta:", e);
+        }
+
+        try {
+          const [storedDir, storedAdnMap] = await Promise.all([
+            storage.getItem<string>("advisors_directory_cache"),
+            storage.getItem<string>("adn_advisor_map"),
+          ]);
+          if (storedDir) advisorsDirectoryRef.current = JSON.parse(storedDir) || {};
+          if (storedAdnMap) adnAdvisorMapRef.current = JSON.parse(storedAdnMap) || {};
+        } catch (e) {
+          console.warn("Error cargando caché de directorio de asesores en login:", e);
+        }
+
+        accessExpiresAtRef.current = null;
+        setAccessExpiresAt(null);
+        lastOnlineValidatedAtRef.current = now;
         advisorRef.current = user;
         setAdvisor(user);
         setUserName(user.nombre);
-        await storage.setItem(
-          "advisor_session",
-          JSON.stringify(sessionData),
-        );
+
+        await persistSessionSnapshot(user, now, now, null, {
+          serverClockOffsetMs: computedOffsetMs,
+          resetClockBaseline: true,
+        });
+        syncTauriUpdaterForAdvisor(user);
         return { success: true };
       } else {
         if (response.status === 429) {
           Logger.warn(`Intento de login limitado por rate limit (429)`, { email });
           return { success: false, error: "rate_limited" };
+        }
+
+        // Si la cuenta tiene periodo vencido/revocado (403), purgar de inmediato cualquier pendiente local de esa cuenta
+        if (response.status === 403) {
+          clearUpdaterSessionWithTauri().catch(() => {});
+          await purgeAccountPendingData(email).catch(() => {});
+          await Promise.allSettled([
+            storage.removeItem("clientes_archive_db"),
+            storage.removeItem("draft_prospect_v1"),
+            Logger.clearLogs(),
+          ]);
         }
 
         try {
@@ -2727,6 +3046,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const bypassLoginForDev = async (role: 'lider' | 'admin' | 'asesor' | 'training' = 'asesor') => {
+    // Seguridad: completamente eliminado/deshabilitado en builds de producción (__DEV__ === false)
+    if (!__DEV__) return;
+
     const devUser: Advisor = {
       id: "DEV-MODE",
       nombre: `Desarrollador (${role})`,
@@ -2738,27 +3060,29 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       canSendReports: true,
     };
 
-    const sessionData = {
-      user: devUser,
-      loginTime: Date.now(),
-      sessionVersion: APP_SESSION_VERSION,
-    };
-
+    const now = Date.now();
     advisorRef.current = devUser;
     setAdvisor(devUser);
     setUserName(devUser.nombre);
-    await storage.setItem("advisor_session", JSON.stringify(sessionData));
+    clearUpdaterSessionWithTauri().catch(() => {});
+    await persistSessionSnapshot(devUser, now, now, null);
   };
 
-  const logout = async () => {
-    Logger.info(`Usuario hizo logout`);
+  const logout = async (reason: LogoutReason = "manual") => {
+    Logger.info(`Usuario hizo logout`, { reason });
     // API v15–v17: Invalidar sesión en el servidor para todos los roles (incluyendo Advisor_Trainee y Training)
     const activeAdvisor = advisorRef.current;
     const tokenToInvalidate = activeAdvisor?.token;
     const shouldNotifyServer = Boolean(
-      tokenToInvalidate && isOnline && activeAdvisor?.id !== "DEV-MODE"
+      tokenToInvalidate && isOnline && (!__DEV__ || !isDevModeAdvisor(activeAdvisor))
     );
     advisorRef.current = null;
+    sessionLoginTimeRef.current = null;
+    sessionLastSeenAtRef.current = null;
+    serverClockOffsetMsRef.current = 0;
+    lastOnlineValidatedAtRef.current = 0;
+    validateInFlightRef.current = null;
+    clearUpdaterSessionWithTauri().catch(() => {});
 
     if (shouldNotifyServer && tokenToInvalidate) {
       try {
@@ -2771,12 +3095,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           { maxRetries: 1 }
         );
       } catch (e) {
-        // Si falla (red caída, servidor no disponible), no bloqueamos el logout local
         console.warn("No se pudo invalidar la sesión en el servidor:", e);
       }
     }
 
-    // Limpieza completa del estado de sesión en memoria (preservando clientes_db locales)
+    // Limpieza total en memoria (sesión, nube, equipo, formulario activo)
     setAdvisor(null);
     setUserName("");
     listaNubeRef.current = [];
@@ -2784,99 +3107,213 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     equipoLiderRef.current = [];
     setEquipoLider([]);
     setIsLider(false);
-    setAsesorSeleccionadoGlobal(null);
     accessExpiresAtRef.current = null;
     setAccessExpiresAt(null);
-    await storage.removeItem("advisor_session");
+    resetWorkingFormState();
+
+    // Purga diferenciada en disco (total en revocación/expiración; aislada por cuenta en logout manual)
+    await purgeSensitiveStorage(reason, activeAdvisor);
   };
 
-  const validateSession = async (): Promise<boolean> => {
-    const activeAdvisor = advisorRef.current || advisor;
-    if (!activeAdvisor?.token) return false;
+  const MIN_ONLINE_VALIDATE_COOLDOWN_MS = 60 * 1000; // 60s anti-tormenta para focus/visibilitychange/PDF
 
-    // DEV MODE BYPASS
-    if (activeAdvisor.id === "DEV-MODE") return true;
+  const validateSession = async (options?: { forceNetwork?: boolean }): Promise<boolean> => {
+    const forceNetwork = options?.forceNetwork !== false;
 
-    // Sin conexión: permitir acceso offline (validado por límite de 7 días en init)
-    if (!isOnline) return true;
+    const runValidation = async (): Promise<boolean> => {
+      const activeAdvisor = advisorRef.current || advisor;
+      if (!activeAdvisor?.token) return false;
 
-    try {
-      // API Desktop v16–v17: GET /api/me/access-status funciona para TODOS los roles
-      // (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training), evitando el hack 422
-      // de /api/profiles/new y el uso indebido del updater /app/d/u.json.
-      const response = await apiFetch("/api/me/access-status", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${activeAdvisor.token}`,
-        },
-      });
-
-      // Auth middleware devuelve 404 text/plain si la sesión fue revocada o venció
-      if (response.status === 404 || response.status === 401 || response.status === 403) {
-        Logger.warn(`Validación de sesión fallida (token revocado/vencido)`, {
-          status: response.status,
-          email: activeAdvisor.email,
-        });
-        Alert.alert(
-          "Error de Autenticación",
-          `El servidor denegó tu sesión (Código: ${response.status}). Saliendo...`
-        );
-        await logout();
+      // Bloqueo defensivo si se detectara payload DEV-MODE fuera de desarrollo
+      if (isForbiddenDevPayload(activeAdvisor)) {
+        await logout("revoked");
         return false;
       }
 
-      // Rate limit persistente: mantener sesión local sin alertas ni cierres
-      if (response.status === 429) {
-        Logger.warn(`Validación de sesión limitada por 429; conservando sesión en caché`);
+      // DEV MODE BYPASS (eliminado por completo en compilaciones de producción)
+      if (__DEV__ && isDevModeAdvisor(activeAdvisor)) return true;
+
+      // 1. Enforcement local inmediato de accessExpiresAt usando reloj estimado del servidor
+      const estimatedServerNow = Date.now() + serverClockOffsetMsRef.current;
+      if (accessExpiresAtRef.current && new Date(accessExpiresAtRef.current).getTime() <= estimatedServerNow) {
+        Alert.alert("Sesión Terminada", "Tu periodo de acceso ha concluido.");
+        await logout("revoked");
+        return false;
+      }
+
+      // 2. Evaluación estricta en vivo de la ventana offline (24h) y detección de retroceso de reloj local
+      const offlineEval = await evaluateOfflineWindow({
+        loginTime: sessionLoginTimeRef.current,
+        sessionLastSeenAt: sessionLastSeenAtRef.current,
+      });
+
+      if (!offlineEval.valid) {
+        if (offlineEval.reason === "clock_rollback") {
+          Logger.warn(`Manipulación de reloj detectada durante validación de sesión`, {
+            email: activeAdvisor.email,
+          });
+          Alert.alert(
+            "Sesión Terminada",
+            "Se detectó una inconsistencia en la fecha u hora del dispositivo. Inicia sesión nuevamente."
+          );
+          await logout("revoked");
+          return false;
+        }
+
+        Logger.warn(`Ventana máxima offline de 24 horas excedida`, {
+          email: activeAdvisor.email,
+          reason: offlineEval.reason,
+        });
+        Alert.alert(
+          "Sesión Expirada",
+          "Han pasado más de 24 horas sin validar tu acceso en línea. Conéctate a internet e inicia sesión nuevamente."
+        );
+        await logout("expired");
+        return false;
+      }
+
+      // 3. Sin conexión: permitir acceso únicamente dentro de la ventana de 24h recién verificada
+      if (!isOnline) {
+        const now = Date.now();
+        sessionLastSeenAtRef.current = Math.max(now, offlineEval.lastKnownMs);
+        await recordMonotonicTimestamp(now);
+        try {
+          if (sessionLoginTimeRef.current) {
+            await persistSessionSnapshot(
+              activeAdvisor,
+              sessionLoginTimeRef.current,
+              sessionLastSeenAtRef.current,
+              accessExpiresAtRef.current
+            );
+          }
+        } catch {
+          // Ignorar error aislado de escritura
+        }
         return true;
       }
 
-      if (response.ok) {
-        try {
-          const data = await response.json();
-          const cutoff = data?.access_expires_at || null;
+      // 3b. Cooldown para disparadores frecuentes (Alt-Tab / Zoom / generación PDF):
+      //     evita tormentas de peticiones y errores 429 si ya validamos online hace < 60s.
+      if (
+        !forceNetwork &&
+        lastOnlineValidatedAtRef.current > 0 &&
+        Date.now() - lastOnlineValidatedAtRef.current < MIN_ONLINE_VALIDATE_COOLDOWN_MS
+      ) {
+        return true;
+      }
+
+      try {
+        // 4. Intentar primero validación nativa desde Tauri (Rust con TLS pinning) si está disponible
+        let status = 0;
+        let parsedCutoff: string | null | undefined = undefined;
+        let serverDateMs: number | null = null;
+
+        const tauriCheck = await verifySessionWithTauri(activeAdvisor.token);
+        if (tauriCheck) {
+          status = tauriCheck.status;
+          parsedCutoff = tauriCheck.access_expires_at ?? null;
+          serverDateMs = typeof tauriCheck.server_time_ms === "number" ? tauriCheck.server_time_ms : null;
+        } else {
+          const response = await apiFetch("/api/me/access-status", {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${activeAdvisor.token}`,
+            },
+          });
+          status = response.status;
+          serverDateMs = parseServerDateHeaderMs(response.headers);
+
+          if (response.ok) {
+            try {
+              const data = await response.json();
+              parsedCutoff = data?.access_expires_at || null;
+            } catch {
+              parsedCutoff = accessExpiresAtRef.current;
+            }
+          }
+        }
+
+        // Auth middleware devuelve 404 text/plain (o 401/403) si la sesión fue revocada o venció
+        if (status === 404 || status === 401 || status === 403) {
+          Logger.warn(`Validación de sesión fallida (token revocado/vencido)`, {
+            status,
+            email: activeAdvisor.email,
+          });
+          Alert.alert(
+            "Error de Autenticación",
+            `El servidor denegó tu sesión (Código: ${status}). Saliendo...`
+          );
+          await logout("revoked");
+          return false;
+        }
+
+        // Rate limit persistente: mantener sesión local dentro de la ventana de 24h
+        if (status === 429) {
+          Logger.warn(`Validación de sesión limitada por 429; conservando sesión en caché`);
+          return true;
+        }
+
+        if (status >= 200 && status < 300) {
+          const now = Date.now();
+          const cutoff = parsedCutoff ?? null;
           accessExpiresAtRef.current = cutoff;
           setAccessExpiresAt(cutoff);
 
-          if (cutoff && new Date(cutoff).getTime() < Date.now()) {
+          // Calibrar offset con el servidor (si envió header Date) para evaluar `access_expires_at`
+          // contra la hora real del servidor sin bloquear equipos con desfase leve de Windows/NTP.
+          const nextOffsetMs = serverDateMs ? serverDateMs - now : serverClockOffsetMsRef.current;
+          serverClockOffsetMsRef.current = nextOffsetMs;
+          const authoritativeNow = serverDateMs ?? (now + nextOffsetMs);
+
+          if (cutoff && new Date(cutoff).getTime() <= authoritativeNow) {
             Alert.alert("Sesión Terminada", "Tu periodo de acceso ha concluido.");
-            await logout();
+            await logout("revoked");
             return false;
           }
-        } catch {
-          // Si la respuesta 200 no trajo JSON parseable en un mock simple, continuar
+
+          lastOnlineValidatedAtRef.current = now;
+
+          Logger.info(`Sesión validada correctamente`, {
+            status,
+            email: activeAdvisor.email,
+            urlSolicitada: "/api/me/access-status",
+            metodo: "GET",
+          });
+
+          // Renovar ventana offline de 24 horas y persistir accessExpiresAt
+          try {
+            await persistSessionSnapshot(activeAdvisor, now, now, cutoff, {
+              serverClockOffsetMs: nextOffsetMs,
+            });
+          } catch {
+            // Ignorar error puramente de escritura
+          }
         }
+
+        return true;
+      } catch (e: any) {
+        // Fallo de red o servidor bloqueado: ya validamos en el paso 2 que está dentro de 24h y sin rollback
+        console.warn(
+          "Fallo en la red o servidor no disponible. Permitiendo acceso offline acotado (máx. 24h).",
+          e?.message
+        );
+        const now = Date.now();
+        sessionLastSeenAtRef.current = Math.max(now, offlineEval.lastKnownMs);
+        await recordMonotonicTimestamp(now);
+        return true;
       }
+    };
 
-      Logger.info(`Sesión validada correctamente`, {
-        status: response.status,
-        email: activeAdvisor.email,
-        urlSolicitada: "/api/me/access-status",
-        metodo: "GET",
-      });
-
-      // Renovar loginTime (7 días de vigencia offline)
-      try {
-        const sessionStr = await storage.getItem<string>("advisor_session");
-        if (sessionStr) {
-          const session = JSON.parse(sessionStr);
-          const newSession = session.user ? session : { user: session };
-          newSession.loginTime = Date.now();
-          newSession.sessionVersion = APP_SESSION_VERSION;
-          await storage.setItem("advisor_session", JSON.stringify(newSession));
-        }
-      } catch {
-        // Ignorar error puramente de escritura
-      }
-
-      return true;
-    } catch (e: any) {
-      console.warn(
-        "Fallo en la red o servidor no disponible. Permitiendo acceso local por caché.",
-        e?.message
-      );
-      return true;
+    // Deduplicación de llamadas concurrentes (evita doble /api/me/access-status en arranque/login)
+    if (validateInFlightRef.current) {
+      return validateInFlightRef.current;
     }
+
+    const promise = runValidation().finally(() => {
+      validateInFlightRef.current = null;
+    });
+    validateInFlightRef.current = promise;
+    return promise;
   };
 
   const verificarLider = async () => {
@@ -2890,8 +3327,8 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       return;
     }
 
-    // DEV MODE BYPASS
-    if (activeAdvisor.id === "DEV-MODE") {
+    // DEV MODE BYPASS (eliminado por completo en compilaciones de producción)
+    if (__DEV__ && isDevModeAdvisor(activeAdvisor)) {
       setIsLider(activeAdvisor.isLider === true);
       if (activeAdvisor.isLider) {
         updateEquipoLider([
@@ -2908,8 +3345,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       return;
     }
 
-    // API Desktop v16: usar GET /api/profile-advisors (ordenado por nombre;
-    // para TeamLeader devuelve subordinados directos; para SuperAdmin incluye todos los Advisors activos)
+    // API Desktop v16: usar GET /api/profile-advisors
     if (activeAdvisor.isLider) {
       setIsLider(true);
       try {
@@ -2921,8 +3357,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           const data = await res.json();
           const rawAdvisors = Array.isArray(data?.advisors) ? data.advisors : [];
           updateEquipoLider(rawAdvisors.map((m: any) => ({ id: m.id, nombre: m.name })));
-        } else if (res.status === 404) {
-          Logger.warn(`GET /api/profile-advisors devolvió 404`, { email: activeAdvisor.email });
+        } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+          Logger.warn(`GET /api/profile-advisors devolvió ${res.status}`, { email: activeAdvisor.email });
+          // Desambiguar si el rechazo proviene de una sesión revocada
+          await validateSession();
         } else {
           // En errores transitorios (429/5xx) conservar la lista previamente cargada
           Logger.warn(`Fallo transitorio en /api/profile-advisors`, { status: res.status });
@@ -2943,66 +3381,62 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
   }, [advisor]);
 
-  // Enforcement local del cutoff de acceso (sin disparar peticiones extra al cambiar accessExpiresAt)
+  // Enforcement local inmediato del cutoff de acceso
   useEffect(() => {
     accessExpiresAtRef.current = accessExpiresAt;
-    if (!advisor?.token || advisor.id === "DEV-MODE" || !accessExpiresAt) return;
-    if (new Date(accessExpiresAt).getTime() < Date.now()) {
+    if (!advisor?.token || (__DEV__ && isDevModeAdvisor(advisor)) || !accessExpiresAt) return;
+    if (new Date(accessExpiresAt).getTime() <= Date.now() + serverClockOffsetMsRef.current) {
       console.warn("Acceso revocado (Offline Enforce)");
       Alert.alert("Sesión Terminada", "Tu periodo de acceso ha concluido.");
-      logout();
+      logout("revoked");
     }
   }, [accessExpiresAt, advisor?.token]);
 
-  // Polling periódico para /api/me/access-status (API v14–v16)
+  // Guardián unificado de sesión (polling cada 5 min + foco de ventana Web/Tauri con cooldown 60s + AppState)
   useEffect(() => {
     if (!advisor?.token) return;
-    if (advisor.id === "DEV-MODE") return;
+    if (__DEV__ && isDevModeAdvisor(advisor)) return;
 
-    const checkAccess = async () => {
-      if (accessExpiresAtRef.current) {
-        if (new Date(accessExpiresAtRef.current).getTime() < Date.now()) {
-          console.warn("Acceso revocado (Offline Enforce)");
-          Alert.alert("Sesión Terminada", "Tu periodo de acceso ha concluido.");
-          logout();
-          return;
-        }
+    const runScheduledCheck = () => {
+      validateSession({ forceNetwork: true }).catch((e) => console.warn("Fallo al verificar sesión", e));
+    };
+    const runThrottledCheck = () => {
+      validateSession({ forceNetwork: false }).catch((e) => console.warn("Fallo al verificar sesión", e));
+    };
+
+    runScheduledCheck();
+    const interval = setInterval(runScheduledCheck, 5 * 60 * 1000); // Cada 5 minutos
+
+    const appStateSub = AppState.addEventListener("change", (nextAppState) => {
+      if (nextAppState === "active") {
+        runThrottledCheck();
       }
+    });
 
-      if (!isOnline) return;
-
-      try {
-        const response = await apiFetch("/api/me/access-status", {
-          method: "GET",
-          headers: { Authorization: `Bearer ${advisor.token}` },
-        });
-
-        if (response.status === 404) {
-          console.warn("Sesión terminada por el servidor (404 access-status).");
-          Logger.warn(`Acceso revocado por el servidor en /api/me/access-status`, {
-            status: response.status,
-            email: advisor.email,
-          });
-          Alert.alert("Sesión Terminada", "El servidor ha revocado tu acceso de forma inmediata.");
-          logout();
-          return;
-        }
-
-        if (response.ok) {
-          const data = await response.json();
-          const cutoff = data.access_expires_at || null;
-          accessExpiresAtRef.current = cutoff;
-          setAccessExpiresAt(cutoff);
-        }
-      } catch (e) {
-        console.warn("Fallo al verificar access-status", e);
+    const handleWindowFocus = () => runThrottledCheck();
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        runThrottledCheck();
       }
     };
 
-    checkAccess(); // Primera vez al montar o loguearse
-    const interval = setInterval(checkAccess, 30 * 60 * 1000); // 30 minutos
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("focus", handleWindowFocus);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      appStateSub.remove();
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", handleWindowFocus);
+      }
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
   }, [advisor?.token, isOnline]);
 
   // --- SETTERS ESTÁNDAR (Igual que antes) ---
@@ -3255,16 +3689,20 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     listaClientesRef.current = nuevaLista;
     setListaClientes(nuevaLista);
     await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
+    const ownerHash = getAccountStorageHash(activeAdvisor?.email);
+    if (ownerHash) {
+      await storage.setItem(CLIENTS_DB_OWNER_KEY, ownerHash).catch(() => {});
+    }
     if (!activeAdvisor?.training) {
       setSyncStatus("pending"); // Activa alerta visual
     }
     showAlert("Prospecto guardado exitosamente.");
 
-    // Log detallado y completo de la estructura generada
+    // Log de auditoría sin volcar datos personales/financieros completos del cliente
     Logger.info(`Prospecto guardado localmente`, {
       id: nuevoClienteObj.id,
-      nombre: nuevoClienteObj.nombre,
-      objetoCompletoGuardado: nuevoClienteObj
+      serverId: nuevoClienteObj.serverId || null,
+      sincronizado: nuevoClienteObj.sincronizado,
     });
 
     // Disparar sincronización automática pasando el contexto actualizado para evitar carrera
@@ -3308,7 +3746,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
     // 1. Intentar descargar el perfil completo desde el servidor
     const activeAdvisor = advisorRef.current || advisor;
-    if (cloudMatch.serverId && isOnline && activeAdvisor?.token && !activeAdvisor.training && activeAdvisor.id !== "DEV-MODE") {
+    if (cloudMatch.serverId && isOnline && activeAdvisor?.token && !activeAdvisor.training && (!__DEV__ || !isDevModeAdvisor(activeAdvisor))) {
       try {
         const res = await apiFetch(`/api/profiles/${cloudMatch.serverId}`, {
           method: "GET",
@@ -3510,7 +3948,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       asesorNuevo: nuevoAsesor || null,
     });
 
-    forceSync(nuevaLista);
+    await forceSync(nuevaLista);
   };
 
   const cargarProspecto = async (cliente: ClienteGuardado) => {
@@ -3632,8 +4070,15 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         } else if (res.status === 429) {
           showAlert("El servidor está ocupado (límite de peticiones). Intenta abrir el prospecto nuevamente en unos segundos.");
           return;
-        } else if (res.status === 401 || res.status === 403 || res.status === 404) {
-          showAlert(`No se pudo obtener el perfil del servidor (${res.status}).`);
+        } else if (res.status === 401 || res.status === 403) {
+          Logger.warn(`GET /api/profiles/{id} rechazado por sesión inválida`, { status: res.status });
+          await logout("revoked");
+          return;
+        } else if (res.status === 404) {
+          // En API v16+, 404 puede indicar perfil inexistente O sesión revocada: desambiguar
+          const stillValid = await validateSession();
+          if (!stillValid) return;
+          showAlert("No se pudo obtener el perfil del servidor (404).");
           return;
         } else {
           showAlert(`Error al obtener el perfil (${res.status}). Intenta de nuevo.`);
@@ -3736,12 +4181,12 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
           });
           setTimeout(() => showAlert("Prospecto eliminado exitosamente."), 100);
         } else if (res.status === 401 || res.status === 403) {
-          // Token inválido o expirado — forzar logout
+          // Token inválido o expirado — forzar logout por revocación
           Logger.warn(`Eliminación rechazada por el servidor (Sesión inválida)`, {
             status: res.status,
             serverId: serverIdToDelete,
           });
-          await logout();
+          await logout("revoked");
         } else if (res.status === 429) {
           Logger.warn(`Eliminación limitada por 429`, { serverId: serverIdToDelete });
           setTimeout(() => showAlert("Prospecto eliminado localmente. El servidor estuvo ocupado (429); intenta refrescar tus ADNs."), 100);
@@ -3765,25 +4210,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   const nuevoAnalisis = (silencioso = false) => {
     // Si reseteamos para un nuevo perfil, eliminamos el draft temporal
     storage.removeItem("draft_prospect_v1").catch(console.error);
-
-    updateCurrentClientId(null);
-    updateCurrentServerId(null);
-    setNombreCliente("");
-    setPerfil(initialPerfil);
-    setHijos([]);
-    setJubilacion(initialJubilacion);
-    setActivos(initialActivos);
-    setPasivos(initialPasivos);
-    setSeguros(initialSeguros);
-    setIngresos(initialIngresos);
-    setGastosBasicos(initialGastosBasicos);
-    setGastosVariables(initialGastosVariables);
-    setFallecimiento(initialFallecimiento);
-    setDetalle(initialDetalle);
-    setCita(initialCita);
-    setReferidos([]);
-    setNotas("");
-    setPiramideLevels([...INITIAL_PIRAMIDE_LEVELS]);
+    resetWorkingFormState();
     if (!silencioso) {
       showAlert("Listo para nuevo prospecto.");
       // Auto-sync solo si no fue un reseteo programático (que probablemente ya lanzó su propio sync)
@@ -3791,70 +4218,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
-  // --- RESPALDO (NUEVO) ---
-  const importarRespaldo = async (
-    jsonDataString: string,
-  ): Promise<{ success: boolean; msg: string; agregados?: number }> => {
-    try {
-      const parsedData = JSON.parse(jsonDataString);
-      if (!Array.isArray(parsedData)) {
-        return {
-          success: false,
-          msg: "El archivo no tiene el formato correcto (debe ser una lista de clientes).",
-        };
-      }
-
-      // Filtrar clientes válidos (debe tener id y nombre)
-      const clientesValidos: ClienteGuardado[] = parsedData.filter(
-        (c) => c && c.id && c.nombre,
-      );
-
-      if (clientesValidos.length === 0) {
-        return {
-          success: false,
-          msg: "El archivo está vacío o no contenía clientes reconocibles.",
-        };
-      }
-
-      // Agregamos o reemplazamos sobre la lista actual base
-      let nuevaLista = [...listaClientesRef.current];
-      let agregados = 0;
-
-      for (const cImport of clientesValidos) {
-        const index = nuevaLista.findIndex(
-          (cLocal) => cLocal.id === cImport.id,
-        );
-        // Si preferimos mantener la versión importada tal cual:
-        if (index >= 0) {
-          nuevaLista[index] = { ...nuevaLista[index], ...cImport };
-        } else {
-          nuevaLista.push(cImport);
-          agregados++;
-        }
-      }
-
-      listaClientesRef.current = nuevaLista;
-      setListaClientes(nuevaLista);
-      await storage.setItem("clientes_db", JSON.stringify(nuevaLista));
-
-      // Si hay conexión y tenemos cosas pendientes que suban (dependiendo de si se importó con local=false)
-      setSyncStatus("pending");
-
-      return {
-        success: true,
-        msg: `¡Respaldo cargado con éxito!`,
-        agregados: agregados,
-      };
-    } catch (error) {
-      console.error("Error validando JSON:", error);
-      return {
-        success: false,
-        msg: "El archivo proporcionado no es un JSON válido o está dañado.",
-      };
-    }
-  };
-
-  // API Desktop v19: Envío de reporte técnico a POST /api/app-reports.
+  // API Desktop v20: Envío de reporte técnico a POST /api/app-reports.
   // Disponible para los 5 roles (SuperAdmin, TeamLeader, Advisor, Advisor_Trainee y Training).
   const sendAppReport = async (comment?: string): Promise<AppReportResult> => {
     const activeAdvisor = advisorRef.current || advisor;
@@ -3883,7 +4247,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       };
     }
 
-    if (activeAdvisor.id === "DEV-MODE") {
+    if (__DEV__ && isDevModeAdvisor(activeAdvisor)) {
       Logger.info("Envío de reporte simulado en DEV-MODE");
       return {
         ok: true,
@@ -3930,7 +4294,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
       const result = await sendAppReportRequest(activeAdvisor.token, built.bodyString);
 
-      // En API v19, 404 en /api/app-reports significa token inválido O rol no autorizado.
+      // En API v20, 404 en /api/app-reports significa token inválido O rol no autorizado.
       // Desambiguamos directamente contra GET /api/me/access-status para distinguir:
       // - 404/401/403 -> sesión definitivamente expirada/revocada (cerrar sesión)
       // - 200 -> sesión definitivamente válida, por lo tanto el rol no tiene permiso (ocultar acción sin logout)
@@ -3960,7 +4324,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
               "Error de Autenticación",
               `El servidor denegó tu sesión (Código: ${accessStatusCode}). Saliendo...`
             );
-            await logout();
+            await logout("revoked");
           }
           return {
             ok: false,
@@ -3972,19 +4336,20 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
         if (accessStatusCode === 200) {
           // Sesión definitivamente vigente: el 404 provino del permiso de rol en /api/app-reports
+          // (los 5 roles permitidos son los mismos que en GET /api/app-update en API v20)
+          clearUpdaterSessionWithTauri().catch(() => {});
           if (advisorRef.current?.token === activeAdvisor.token) {
             const updatedUser: Advisor = { ...activeAdvisor, canSendReports: false };
             advisorRef.current = updatedUser;
             setAdvisor(updatedUser);
             try {
-              const sessionStr = await storage.getItem<string>("advisor_session");
-              if (sessionStr) {
-                const parsed = JSON.parse(sessionStr);
-                const nextSession = parsed.user
-                  ? { ...parsed, user: updatedUser }
-                  : { user: updatedUser, loginTime: Date.now(), sessionVersion: APP_SESSION_VERSION };
-                await storage.setItem("advisor_session", JSON.stringify(nextSession));
-              }
+              const now = Date.now();
+              await persistSessionSnapshot(
+                updatedUser,
+                sessionLoginTimeRef.current || now,
+                Math.max(now, sessionLastSeenAtRef.current || now),
+                accessExpiresAtRef.current
+              );
             } catch {
               // Ignorar error puramente de persistencia
             }
@@ -4099,7 +4464,6 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         actualizarEstadoProspecto, // <--- Nueva función expuesta
         actualizarAcompanamiento,
         actualizarAsesorProspecto,
-        importarRespaldo, // <--- Para respaldos
 
         // Líder de Equipo / SuperAdmin
         isLider,

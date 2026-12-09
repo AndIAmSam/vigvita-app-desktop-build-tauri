@@ -229,4 +229,56 @@ describe('PDF Generator Utility', () => {
     expect(eduSection).toContain('Sin hijos incluidos en el análisis educativo.');
     expect(eduSection).toContain('$0.00');
   });
+
+  it('Previene DOM XSS escapando HTML/scripts inyectados en cliente, notas, dependientes, referidos y colores', async () => {
+    const xssData = {
+      ...fullData,
+      nombreCliente: '<script>alert("xss")</script>Juan & "Amigos"',
+      advisor: { nombre: '<b>Asesor</b>', email: 'asesor@vigvita.com' },
+      perfil: {
+        ...fullData.perfil,
+        notaProteccion: '<img src=x onerror=alert(1)>',
+        dependientes: [
+          { id: 'd1', nombre: '<svg onload=alert(2)>', edad: '5', parentesco: 'Hijo', notas: '<iframe src="evil">' },
+        ],
+      },
+      referidos: [
+        { id: 'r1', nombre: '<script>steal()</script>', ocupacion: 'Dev', edad: '30', grupoFamiliar: 'Fam', telefono: '555', entorno: 'Familiar' },
+      ],
+      piramideLevels: [
+        { id: 'custom', label: '<img onerror=pwn>', color: 'red; background:url(javascript:alert(1))' },
+      ],
+    };
+
+    await generatePDF(xssData, 'asesor');
+    const html = (Print.printToFileAsync as jest.Mock).mock.calls[0][0].html as string;
+
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('<img src=x');
+    expect(html).not.toContain('<svg onload');
+    expect(html).not.toContain('<iframe');
+    expect(html).not.toContain('javascript:alert');
+    expect(html).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+    expect(html).toContain('background-color: #2665ad;');
+  });
+
+  it('Aplica marca de agua forense y pie confidencial SOLO en reporte interno (asesor) y pie limpio en reporte cliente', async () => {
+    const withAdvisor = {
+      ...fullData,
+      advisor: { nombre: 'Ana López', email: 'ana@vigvita.com' },
+    };
+
+    await generatePDF(withAdvisor, 'asesor');
+    const htmlAsesor = (Print.printToFileAsync as jest.Mock).mock.calls[0][0].html as string;
+    expect(htmlAsesor).toContain('internal-watermark-layer');
+    expect(htmlAsesor).toContain('USO INTERNO');
+    expect(htmlAsesor).toContain('Ana López (ana@vigvita.com)');
+    expect(htmlAsesor).toContain('Uso interno confidencial');
+
+    await generatePDF(withAdvisor, 'cliente');
+    const htmlCliente = (Print.printToFileAsync as jest.Mock).mock.calls[1][0].html as string;
+    expect(htmlCliente).not.toContain('<div class="internal-watermark-layer"');
+    expect(htmlCliente).not.toContain('Uso interno confidencial');
+    expect(htmlCliente).toContain('Documento informativo elaborado por Ana López');
+  });
 });

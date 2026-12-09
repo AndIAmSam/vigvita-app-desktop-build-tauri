@@ -27,7 +27,7 @@ export default function ReferidosScreen() {
     nombreCliente, perfil, piramideLevels,
     hijos, jubilacion, activos, pasivos, seguros, ingresos,
     gastosBasicos, gastosVariables, fallecimiento, detalle,
-    cita, referidos, upsertReferido, advisor
+    cita, referidos, upsertReferido, advisor, validateSession
   } = useFinancialData();
 
   const [loading, setLoading] = useState(false);
@@ -99,6 +99,16 @@ export default function ReferidosScreen() {
   const parse = (val: string) => parseFloat(val) || 0;
   const handleGeneratePDF = async (type: 'cliente' | 'asesor') => {
     setLoading(true);
+    try {
+      const sessionOk = await validateSession({ forceNetwork: false });
+      if (!sessionOk) {
+        setLoading(false);
+        return;
+      }
+    } catch {
+      setLoading(false);
+      return;
+    }
     // Recálculos
     const hijosActivos = hijos.filter(isHijoAnalisisActivo);
     const educacionAnual = hijosActivos.reduce((acc, h) => acc + (Number(h.ahorroAnual) || 0), 0);
