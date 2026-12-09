@@ -9,6 +9,7 @@
 #
 # Every endpoint below answers only on https://panel.vigvita.com.mx. A request on
 # any other host gets 404.
+#
 # =============================================================================
 
 global_specs:
