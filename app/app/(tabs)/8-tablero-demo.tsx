@@ -25,6 +25,13 @@ const COLORS = {
 
 const ITEMS_PER_PAGE = 10;
 
+const normalizeSearchText = (value?: unknown): string =>
+    String(value ?? "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim()
+        .toLowerCase();
+
 export default function TableroCopiaScreen() {
     const router = useRouter();
     const {
@@ -67,9 +74,9 @@ export default function TableroCopiaScreen() {
         [equipoLider, isAdmin]
     );
     const filteredAdvisors = useMemo(() => {
-        const q = searchAdvisorText.trim().toLowerCase();
+        const q = normalizeSearchText(searchAdvisorText);
         if (!q) return visibleAdvisors;
-        return visibleAdvisors.filter((m) => m.nombre.toLowerCase().includes(q));
+        return visibleAdvisors.filter((m) => normalizeSearchText(m.nombre).includes(q));
     }, [visibleAdvisors, searchAdvisorText]);
     const pendingCount = useMemo(
         () => listaClientes.filter((c) => !c.sincronizado).length,
@@ -125,10 +132,13 @@ export default function TableroCopiaScreen() {
 
         let list = [...localRev, ...uniqueCloudProfiles];
 
-        // 3. Filtro Búsqueda
-        if (searchText.trim() !== "") {
-            const lowerSearch = searchText.toLowerCase();
-            list = list.filter(c => c.nombre.toLowerCase().includes(lowerSearch) || c.fechaCreacion.includes(lowerSearch));
+        // 3. Filtro Búsqueda (insensible a mayúsculas, acentos y espacios externos)
+        const normalizedSearch = normalizeSearchText(searchText);
+        if (normalizedSearch !== "") {
+            list = list.filter(c =>
+                normalizeSearchText(c.nombre).includes(normalizedSearch) ||
+                normalizeSearchText(c.fechaCreacion).includes(normalizedSearch)
+            );
         }
         return list;
     }, [listaClientes, listaNube, searchText]);
@@ -174,14 +184,14 @@ export default function TableroCopiaScreen() {
         // 2. Ordenar por más recientes primero
         allRefs.reverse();
 
-        // 3. Filtrar
-        if (searchRefText.trim() !== "") {
-            const lowerFilter = searchRefText.toLowerCase();
+        // 3. Filtrar (insensible a mayúsculas, acentos y espacios externos)
+        const normalizedRefFilter = normalizeSearchText(searchRefText);
+        if (normalizedRefFilter !== "") {
             allRefs = allRefs.filter(r =>
-                (r.nombre && r.nombre.toLowerCase().includes(lowerFilter)) ||
-                (r.prospectoPadre && r.prospectoPadre.toLowerCase().includes(lowerFilter)) ||
-                (r.ocupacion && r.ocupacion.toLowerCase().includes(lowerFilter)) ||
-                (r.telefono && r.telefono.toLowerCase().includes(lowerFilter))
+                normalizeSearchText(r.nombre).includes(normalizedRefFilter) ||
+                normalizeSearchText(r.prospectoPadre).includes(normalizedRefFilter) ||
+                normalizeSearchText(r.ocupacion).includes(normalizedRefFilter) ||
+                normalizeSearchText(r.telefono).includes(normalizedRefFilter)
             );
         }
         return allRefs;
@@ -234,7 +244,7 @@ export default function TableroCopiaScreen() {
 
         abrirModalEstado(draftProspecto);
     };
-    const handleLimpiar = () => confirmarAccion("¿Iniciar nuevo prospecto?", nuevoAnalisis);
+    const handleLimpiar = () => confirmarAccion("¿Iniciar nuevo prospecto?", () => nuevoAnalisis());
     const handleCargar = (c: any) => confirmarAccion(`¿Cargar "${c.nombre}"?`, () => cargarProspecto(c));
     const handleBorrar = (id: string) => {
         const target =
@@ -607,6 +617,14 @@ export default function TableroCopiaScreen() {
                                 <Text style={styles.modalSubtitleCierre}>Registro de Acompañamiento (Paso 2 de 2)</Text>
                                 <Text style={styles.modalTitleCierre} numberOfLines={1}>{nombreCliente || "Nuevo Prospecto"}</Text>
                                 <Text style={styles.modalClientDate}>¿Este ADN se hizo acompañado?</Text>
+                                {asesorSeleccionadoGlobal && (
+                                    <View style={{ alignSelf: 'flex-start', backgroundColor: '#e0f2fe', paddingVertical: 4, paddingHorizontal: 10, borderRadius: 12, marginTop: 6, flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#bae6fd' }}>
+                                        <FontAwesome name="user" size={11} color={COLORS.azul1} style={{ marginRight: 5 }} />
+                                        <Text style={{ fontSize: 11, color: COLORS.azul1, fontWeight: 'bold' }}>
+                                            Hecho para: {asesorSeleccionadoGlobal.nombre}
+                                        </Text>
+                                    </View>
+                                )}
                             </View>
                             <TouchableOpacity style={styles.closeBtnIcon} onPress={cerrarAcompSaveModal}>
                                 <FontAwesome name="times" size={16} color={COLORS.textoGris} />
@@ -682,6 +700,21 @@ export default function TableroCopiaScreen() {
                                 <Text style={styles.modalSubtitleCierre}>Estatus del Prospecto</Text>
                                 <Text style={styles.modalTitleCierre} numberOfLines={1}>{modalClient?.nombre}</Text>
                                 <Text style={styles.modalClientDate}>Registrado: {modalClient?.fechaCreacion}</Text>
+                                {(() => {
+                                    const targetAdvisorName =
+                                        modalClient?.id === 'NUEVO_DRAFT_PENDING'
+                                            ? asesorSeleccionadoGlobal?.nombre
+                                            : modalClient?.asesorAsignado?.nombre;
+                                    if (!targetAdvisorName) return null;
+                                    return (
+                                        <View style={{ alignSelf: 'flex-start', backgroundColor: '#e0f2fe', paddingVertical: 4, paddingHorizontal: 10, borderRadius: 12, marginTop: 6, flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#bae6fd' }}>
+                                            <FontAwesome name="user" size={11} color={COLORS.azul1} style={{ marginRight: 5 }} />
+                                            <Text style={{ fontSize: 11, color: COLORS.azul1, fontWeight: 'bold' }}>
+                                                Hecho para: {targetAdvisorName}
+                                            </Text>
+                                        </View>
+                                    );
+                                })()}
                             </View>
                             <TouchableOpacity style={styles.closeBtnIcon} onPress={cerrarModalEstado}>
                                 <FontAwesome name="times" size={16} color={COLORS.textoGris} />
@@ -882,8 +915,7 @@ export default function TableroCopiaScreen() {
                                                 setModalAsesoresVisible(false);
                                                 setTimeout(() => {
                                                     confirmarAccion(`¿Iniciar un nuevo prospecto para ${miembro.nombre}?`, () => {
-                                                        setAsesorSeleccionadoGlobal(miembro);
-                                                        nuevoAnalisis();
+                                                        nuevoAnalisis(false, { asesorAsignado: miembro });
                                                     });
                                                 }, 150); // Pequeño delay para asegurar que el primer Modal termine de cerrarse
                                             }}

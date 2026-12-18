@@ -6,7 +6,7 @@
  */
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
-import { FinancialProvider, useFinancialData } from '../../context/FinancialContext';
+import { FinancialProvider, useFinancialData, APP_SESSION_VERSION } from '../../context/FinancialContext';
 
 describe('Team Leader Operations', () => {
   let ctx: ReturnType<typeof useFinancialData>;
@@ -602,6 +602,277 @@ describe('Team Leader Operations', () => {
     expect(resavePayload.id).toBe(ricardoServerUuid);
     expect(resavePayload.advisor_id).toBe(joseUuid);
     expect(resavePayload.data.notes).toBe('Versión 2 editada tras rescate');
+
+    root.unmount();
+  });
+
+  it('Regresión v1.3.17 (caso Diego): nuevoAnalisis con asesorAsignado preserva el asesor y envía advisor_id al servidor', async () => {
+    const memberUuid = '11111111-2222-4333-8444-555555555555';
+    const createdProfileUuid = '99999999-8888-4777-8666-555555555555';
+    const member = { id: memberUuid, nombre: 'Asesor De Equipo' };
+    const sentPayloads: any[] = [];
+    const { Logger } = require('../../utils/logger');
+
+    (global.fetch as jest.Mock).mockImplementation(async (url: string, opts?: any) => {
+      if (url.includes('/api/login')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ token: 'diego-leader-tok', is_leader: true, name: 'Diego Domínguez' }),
+        };
+      }
+      if (url.includes('/api/profile-advisors')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ advisors: [{ id: memberUuid, name: member.nombre }] }),
+        };
+      }
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        const parsed = JSON.parse(opts.body);
+        sentPayloads.push(parsed);
+        return {
+          status: 201,
+          ok: true,
+          json: async () => ({ data: [createdProfileUuid] }),
+        };
+      }
+      if (url.includes(`/api/profiles/${createdProfileUuid}`) && (!opts?.method || opts.method === 'GET')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            id: createdProfileUuid,
+            client_name: 'Prospecto Para Asesor',
+            data: { profile: { phone: '5512345678' }, priority_levels: [{}, {}, {}, {}], referrals: [], children: [] },
+          }),
+        };
+      }
+      if (url.includes('/api/profiles') && (!opts?.method || opts.method === 'GET')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            profiles: sentPayloads.length > 0 ? [
+              {
+                id: createdProfileUuid,
+                client_name: 'Prospecto Para Asesor',
+                status: 'pending',
+                accompaniment_status: 'observation',
+                created_at: '2026-12-18T10:00:00Z',
+                relationship: { created_for: member.nombre },
+              },
+            ] : [],
+          }),
+        };
+      }
+      return { status: 200, ok: true, json: async () => ({ access_expires_at: null }) };
+    });
+
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    await act(async () => {
+      await ctx.login('diego@vigvita.com', 'password123');
+    });
+    await act(async () => {
+      await ctx.verificarLider();
+    });
+
+    // Simular un prospecto previo YA cargado desde la nube (con currentClientId y currentServerId activos)
+    // para confirmar que el reset atómico limpia todo (incluido serverId) EXCEPTO el asesor destino
+    await act(async () => {
+      await ctx.cargarProspecto({
+        id: 'aaaaaaaa-0000-4000-8000-000000000001',
+        serverId: 'aaaaaaaa-0000-4000-8000-000000000001',
+        nombre: 'Prospecto Previo En Nube',
+        fechaCreacion: '10/12/2026',
+        sincronizado: true,
+        data: { perfil: { telefono: '5500000000', dependientes: [] }, notas: 'Nota vieja' },
+      } as any);
+    });
+    expect(ctx.currentClientId).toBe('aaaaaaaa-0000-4000-8000-000000000001');
+    expect(ctx.currentServerId).toBe('aaaaaaaa-0000-4000-8000-000000000001');
+
+    // Iniciar nuevo ADN para un miembro del equipo (flujo atómico)
+    await act(async () => {
+      ctx.nuevoAnalisis(false, { asesorAsignado: member });
+    });
+
+    expect(ctx.nombreCliente).toBe('');
+    expect(ctx.notas).toBe('');
+    expect(ctx.currentClientId).toBeNull();
+    expect(ctx.currentServerId).toBeNull();
+    expect(ctx.asesorSeleccionadoGlobal).toEqual(member);
+
+    // Capturar prospecto y guardar (simulando el guardado + nuevoAnalisis(true) del Tablero)
+    act(() => {
+      ctx.setNombreCliente('Prospecto Para Asesor');
+      ctx.updatePerfil('telefono', '5512345678');
+    });
+
+    (Logger.info as jest.Mock).mockClear();
+    await act(async () => {
+      await ctx.guardarProspecto('en_espera', [], 'observation');
+      ctx.nuevoAnalisis(true);
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    // 1. El payload enviado al servidor DEBE incluir advisor_id y NO id previo
+    expect(sentPayloads.length).toBe(1);
+    expect(sentPayloads[0].clients[0].name).toBe('Prospecto Para Asesor');
+    expect(sentPayloads[0].clients[0].advisor_id).toBe(memberUuid);
+    expect(sentPayloads[0].clients[0].id).toBeUndefined();
+
+    // 2. El registro en listaNube conserva la atribución "hecho para"
+    const cloudEntry = ctx.listaNube.find((c) => c.serverId === createdProfileUuid);
+    expect(cloudEntry).toBeDefined();
+    expect(cloudEntry?.asesorAsignado).toEqual(member);
+
+    // 3. Después del guardado, asesorSeleccionadoGlobal se limpió para no contaminar el siguiente ADN
+    expect(ctx.asesorSeleccionadoGlobal).toBeNull();
+
+    // 4. Los logs registran trazabilidad booleana/numérica sin exponer PII
+    const logCalls = (Logger.info as jest.Mock).mock.calls;
+    const savedLog = logCalls.find((c: any[]) => c[0] === 'Prospecto guardado localmente');
+    const syncStartLog = logCalls.find((c: any[]) => c[0] === 'Sincronización iniciada');
+    expect(savedLog?.[1]?.conAsesorAsignado).toBe(true);
+    expect(syncStartLog?.[1]?.conAdvisorId).toBe(1);
+    expect(JSON.stringify(logCalls)).not.toContain('Prospecto Para Asesor');
+    expect(JSON.stringify(logCalls)).not.toContain(member.nombre);
+
+    root.unmount();
+  });
+
+  it('nuevoAnalisis sin opciones y logout limpian asesorSeleccionadoGlobal; preserveAsesor lo conserva', async () => {
+    const member = { id: '22222222-3333-4444-8555-666666666666', nombre: 'Asesor Conservado' };
+
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    await act(async () => {
+      await ctx.bypassLoginForDev('lider');
+    });
+
+    // preserveAsesor: true conserva selección previa al limpiar formulario
+    act(() => {
+      ctx.setAsesorSeleccionadoGlobal(member);
+      ctx.setNombreCliente('Algo');
+    });
+    await act(async () => {
+      ctx.nuevoAnalisis(true, { preserveAsesor: true });
+    });
+    expect(ctx.nombreCliente).toBe('');
+    expect(ctx.asesorSeleccionadoGlobal).toEqual(member);
+
+    // nuevoAnalisis() normal (botón "Nuevo") SÍ limpia asesorSeleccionadoGlobal
+    await act(async () => {
+      ctx.nuevoAnalisis(true);
+    });
+    expect(ctx.asesorSeleccionadoGlobal).toBeNull();
+
+    // logout() siempre limpia asesorSeleccionadoGlobal
+    await act(async () => {
+      ctx.nuevoAnalisis(true, { asesorAsignado: member });
+    });
+    expect(ctx.asesorSeleccionadoGlobal).toEqual(member);
+    await act(async () => {
+      await ctx.logout();
+    });
+    expect(ctx.asesorSeleccionadoGlobal).toBeNull();
+
+    root.unmount();
+  });
+
+  it('Borrador draft_prospect_v1 preserva asesorSeleccionadoGlobal entre reinicios y descarta serverId huérfano', async () => {
+    const mockStorage = require('@react-native-async-storage/async-storage');
+    const memberUuid = '33333333-4444-4555-8666-777777777777';
+    const orphanServerUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const member = { id: memberUuid, nombre: 'Asesor Recuperado' };
+    const sentPayloads: any[] = [];
+
+    // Simular borrador persistido de un ADN nuevo para otro asesor que además traía un serverId huérfano legacy
+    await mockStorage.setItem(
+      'advisor_session',
+      JSON.stringify({
+        user: {
+          id: 'ADV-99',
+          nombre: 'Líder',
+          email: 'lider@vigvita.com',
+          token: 'valid-leader-tok',
+          isLider: true,
+          isAdmin: false,
+          training: false,
+        },
+        loginTime: Date.now(),
+        lastSeenAt: Date.now(),
+        sessionVersion: APP_SESSION_VERSION,
+      })
+    );
+    await mockStorage.setItem(
+      'draft_prospect_v1',
+      JSON.stringify({
+        currentClientId: null,
+        currentServerId: orphanServerUuid,
+        asesorSeleccionadoGlobal: member,
+        nombreCliente: 'Prospecto En Borrador',
+        perfil: { telefono: '5511223344', ocupacion: 'Ingeniero', dependientes: [] },
+      })
+    );
+
+    (global.fetch as jest.Mock).mockImplementation(async (url: string, opts?: any) => {
+      if (url.includes('/api/profile-advisors')) {
+        return { status: 200, ok: true, json: async () => ({ advisors: [{ id: memberUuid, name: member.nombre }] }) };
+      }
+      if (opts?.method === 'POST' && url.includes('/api/profiles/new')) {
+        sentPayloads.push(JSON.parse(opts.body));
+        return { status: 201, ok: true, json: async () => ({ data: ['dddddddd-1111-4222-8333-444444444444'] }) };
+      }
+      if (url.includes('/api/profiles/dddddddd-1111-4222-8333-444444444444')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ data: { profile: { phone: '5511223344' }, priority_levels: [{}, {}, {}, {}], referrals: [], children: [] } }),
+        };
+      }
+      return { status: 200, ok: true, json: async () => ({ profiles: [], access_expires_at: null }) };
+    });
+
+    let root: any;
+    await act(async () => {
+      root = renderer.create(
+        <FinancialProvider>
+          <TestConsumer />
+        </FinancialProvider>
+      );
+    });
+
+    // Debe haber restaurado el asesor asignado pero DESCARTADO el serverId huérfano (currentClientId === null)
+    expect(ctx.currentClientId).toBeNull();
+    expect(ctx.currentServerId).toBeNull();
+    expect(ctx.asesorSeleccionadoGlobal).toEqual(member);
+    expect(ctx.nombreCliente).toBe('Prospecto En Borrador');
+
+    await act(async () => {
+      await ctx.guardarProspecto('en_espera', [], 'unaccompanied');
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(sentPayloads.length).toBe(1);
+    expect(sentPayloads[0].clients[0].id).toBeUndefined();
+    expect(sentPayloads[0].clients[0].advisor_id).toBe(memberUuid);
 
     root.unmount();
   });

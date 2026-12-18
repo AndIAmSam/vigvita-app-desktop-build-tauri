@@ -439,9 +439,9 @@ describe('Device Info & Per-Account Device Token (API Desktop v19)', () => {
       expect(meta.os.length).toBeLessThanOrEqual(MAX_OS_CHARS);
     });
 
-    it('API v20 — getAppVersion cumple SemVer 2.0 estricto sin prefijo "v" y <= 32 chars (1.3.17)', () => {
+    it('API v20 — getAppVersion cumple SemVer 2.0 estricto sin prefijo "v" y <= 32 chars', () => {
       const ver = getAppVersion();
-      expect(ver).toBe('1.3.17');
+      expect(ver).toBe(APP_VERSION);
       expect(ver.startsWith('v')).toBe(false);
       expect(isValidSemverVersion(ver)).toBe(true);
       expect(isValidSemverVersion('0.0.1')).toBe(true);

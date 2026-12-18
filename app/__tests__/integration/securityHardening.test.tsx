@@ -33,6 +33,7 @@ import {
   evaluateOfflineWindow,
 } from '../../utils/secureBridge';
 import { DEVICE_TOKENS_STORAGE_KEY } from '../../utils/deviceInfo';
+import { APP_VERSION } from '../../constants/AppInfo';
 import { FIXTURES } from '../setup/testSetup';
 
 let ctx: any;
@@ -900,7 +901,7 @@ describe('Security Hardening — Auth, Offline 24h, Purge & Bridge', () => {
           });
           expect(invokeMock).toHaveBeenCalledWith('set_updater_session', {
             token: `tok-${roleCase.redirect}`,
-            currentVersion: '1.3.17',
+            currentVersion: APP_VERSION,
           });
 
           invokeMock.mockClear();
@@ -991,7 +992,7 @@ describe('Security Hardening — Auth, Offline 24h, Purge & Bridge', () => {
         });
         expect(invokeMock).toHaveBeenCalledWith('set_updater_session', {
           token: FIXTURES.ADVISOR.token,
-          currentVersion: '1.3.17',
+          currentVersion: APP_VERSION,
         });
 
         root.unmount();

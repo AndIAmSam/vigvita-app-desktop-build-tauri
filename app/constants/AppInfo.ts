@@ -6,7 +6,7 @@
  *   `POST /api/app-reports` y el puente de sesión del actualizador (`GET /api/app-update`, API Desktop v20).
  * - `APP_RELEASE_NOTES` alimenta el modal de "Notas de versión" en Configuración.
  */
-export const APP_VERSION = "1.3.17";
+export const APP_VERSION = "1.3.18";
 
 export const APP_RELEASE_NOTES_URL = "https://panel.vigvita.com.mx/vigadn/release-notes";
 

@@ -306,6 +306,13 @@ export interface ClienteGuardado {
   data: any;
 }
 
+export interface NuevoAnalisisOptions {
+  /** Conserva el asesor seleccionado globalmente al limpiar el formulario. */
+  preserveAsesor?: boolean;
+  /** Asigna explícitamente el asesor destino de forma atómica tras limpiar el formulario. */
+  asesorAsignado?: { id: string; nombre: string } | null;
+}
+
 // Interfaz del Contexto
 interface FinancialData {
   // Auth
@@ -421,7 +428,7 @@ interface FinancialData {
   listaClientes: ClienteGuardado[];
   currentClientId: string | null;
   borrarCliente: (id: string) => Promise<void>;
-  nuevoAnalisis: (silencioso?: boolean) => void;
+  nuevoAnalisis: (silencioso?: boolean, options?: NuevoAnalisisOptions) => void;
 
   // Función para cambiar estatus de la venta
   toggleCierreProspecto: (
@@ -563,7 +570,13 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   // LÍDER DE EQUIPO / SUPERADMIN (API v16: /api/profile-advisors)
   const [isLider, setIsLider] = useState(false);
   const [equipoLider, setEquipoLider] = useState<{ id: string; nombre: string }[]>([]);
-  const [asesorSeleccionadoGlobal, setAsesorSeleccionadoGlobal] = useState<{ id: string; nombre: string } | null>(null);
+  const [asesorSeleccionadoGlobal, setAsesorSeleccionadoGlobalState] = useState<{ id: string; nombre: string } | null>(null);
+  const asesorSeleccionadoGlobalRef = useRef<{ id: string; nombre: string } | null>(null);
+  asesorSeleccionadoGlobalRef.current = asesorSeleccionadoGlobal;
+  const setAsesorSeleccionadoGlobal = (asesor: { id: string; nombre: string } | null) => {
+    asesorSeleccionadoGlobalRef.current = asesor;
+    setAsesorSeleccionadoGlobalState(asesor);
+  };
   const equipoLiderRef = useRef<{ id: string; nombre: string }[]>([]);
   const advisorsDirectoryRef = useRef<Record<string, string>>({});
   const adnAdvisorMapRef = useRef<Record<string, { id: string; nombre: string }>>({});
@@ -778,7 +791,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
     const snapshot = {
       currentClientId,
-      currentServerId,
+      currentServerId: currentClientId ? currentServerId : null,
       asesorSeleccionadoGlobal,
       nombreCliente,
       perfil,
@@ -807,6 +820,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     isInitialized,
     advisor,
     currentClientId,
+    currentServerId,
     asesorSeleccionadoGlobal,
     nombreCliente,
     perfil,
@@ -1541,6 +1555,10 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
         clienteId: cliente.id,
         advisorId: resolvedAdvisorId,
       });
+    } else if (cliente.asesorAsignado) {
+      Logger.warn(`asesorAsignado sin UUID resoluble omitido en payload`, {
+        clienteId: cliente.id,
+      });
     }
 
     return { cliente, payloadClient, sentServerId, resolvedAdvisorId };
@@ -1684,6 +1702,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
 
         Logger.info(`Sincronización iniciada`, {
           clientes: chunkEntries.length,
+          conAdvisorId: chunkEntries.filter((e) => Boolean(e.payloadClient.advisor_id)).length,
           url: "/api/profiles/new",
         });
 
@@ -2464,10 +2483,14 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
   };
 
   // --- HELPER: Limpieza completa del formulario activo en memoria ---
-  const resetWorkingFormState = () => {
+  const resetWorkingFormState = (options?: NuevoAnalisisOptions) => {
     updateCurrentClientId(null);
     updateCurrentServerId(null);
-    setAsesorSeleccionadoGlobal(null);
+    if (options && "asesorAsignado" in options) {
+      setAsesorSeleccionadoGlobal(options.asesorAsignado ?? null);
+    } else if (!options?.preserveAsesor) {
+      setAsesorSeleccionadoGlobal(null);
+    }
     setNombreCliente("");
     setPerfil(initialPerfil);
     setHijos([]);
@@ -2778,8 +2801,14 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
                 storage.removeItem("draft_prospect_v1");
               } else {
                 if (draftObj.currentClientId !== undefined) updateCurrentClientId(draftObj.currentClientId);
-                if (draftObj.currentServerId !== undefined) updateCurrentServerId(draftObj.currentServerId);
-                if (draftObj.asesorSeleccionadoGlobal) setAsesorSeleccionadoGlobal(draftObj.asesorSeleccionadoGlobal);
+                if (draftObj.currentClientId && draftObj.currentServerId !== undefined) {
+                  updateCurrentServerId(draftObj.currentServerId);
+                } else {
+                  updateCurrentServerId(null);
+                }
+                if (!draftObj.currentClientId && draftObj.asesorSeleccionadoGlobal) {
+                  setAsesorSeleccionadoGlobal(draftObj.asesorSeleccionadoGlobal);
+                }
                 if (draftObj.nombreCliente) setNombreCliente(draftObj.nombreCliente);
                 if (draftObj.perfil) setPerfil(draftObj.perfil);
                 if (draftObj.hijos) setHijos(draftObj.hijos);
@@ -3578,7 +3607,9 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     };
     let nuevaLista = [...listaClientesRef.current];
     const activeClientId = currentClientIdRef.current;
-    const activeServerId = currentServerIdRef.current;
+    // Invariante de integridad: un prospecto genuinamente nuevo (sin activeClientId)
+    // nunca debe heredar un serverId residual (evita sobrescribir otro perfil en la nube).
+    const activeServerId = activeClientId ? currentServerIdRef.current : null;
 
     // Buscar el prospecto original en local O nube (por ID local o por serverId) para preservar
     // asesorAsignado y fechaCreacion incluso tras un Rescue Mode parcial que lo movió a la nube.
@@ -3609,10 +3640,11 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     );
     // Para ADNs existentes (locales o ya en nube con serverId) priorizar SIEMPRE su asesor original;
     // solo usar asesorSeleccionadoGlobal para ADNs genuinamente nuevos.
+    const selectedGlobalAsesor = asesorSeleccionadoGlobalRef.current;
     const isExistingClient = Boolean(prospectoOriginal || activeServerId);
     const asesorFinal = isExistingClient
       ? resolvedOriginalAsesor
-      : asesorSeleccionadoGlobal || undefined;
+      : hydrateAsesorAsignado(selectedGlobalAsesor || undefined);
 
     const estatusInicial =
       estadoOverride ||
@@ -3677,7 +3709,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     } else {
       nuevaLista.push(nuevoClienteObj);
       updateCurrentClientId(nuevoClienteObj.id);
-      if (asesorSeleccionadoGlobal) {
+      if (asesorSeleccionadoGlobalRef.current) {
         setAsesorSeleccionadoGlobal(null);
       }
     }
@@ -3703,6 +3735,7 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
       id: nuevoClienteObj.id,
       serverId: nuevoClienteObj.serverId || null,
       sincronizado: nuevoClienteObj.sincronizado,
+      conAsesorAsignado: Boolean(nuevoClienteObj.asesorAsignado?.id),
     });
 
     // Disparar sincronización automática pasando el contexto actualizado para evitar carrera
@@ -4207,12 +4240,20 @@ export const FinancialProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
-  const nuevoAnalisis = (silencioso = false) => {
+  const nuevoAnalisis = (
+    silencioso = false,
+    options?: NuevoAnalisisOptions
+  ) => {
     // Si reseteamos para un nuevo perfil, eliminamos el draft temporal
     storage.removeItem("draft_prospect_v1").catch(console.error);
-    resetWorkingFormState();
+    resetWorkingFormState(options);
     if (!silencioso) {
-      showAlert("Listo para nuevo prospecto.");
+      const targetAsesor = asesorSeleccionadoGlobalRef.current;
+      showAlert(
+        targetAsesor?.nombre
+          ? `Listo para nuevo prospecto para ${targetAsesor.nombre}.`
+          : "Listo para nuevo prospecto."
+      );
       // Auto-sync solo si no fue un reseteo programático (que probablemente ya lanzó su propio sync)
       forceSync();
     }
